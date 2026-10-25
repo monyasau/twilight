@@ -1,6 +1,6 @@
 //! On-disk settings.
 //!
-//! Twilight stores precisely three values in a plain text file, so it uses a
+//! Twilight stores its handful of values in a plain text file, so it uses a
 //! tiny `key = value` parser instead of a serialisation dependency. Missing or
 //! unusable settings are treated identically: the caller is told there is no
 //! configuration yet and falls back to the defaults.
@@ -20,6 +20,32 @@ const SECS_PER_DAY: i64 = 86_400;
 pub const DEFAULT_LIGHT_AT: i64 = 7 * 3600;
 pub const DEFAULT_DARK_AT: i64 = 19 * 3600;
 
+/// One of the two themes Twilight applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Theme {
+    Light,
+    Dark,
+}
+
+impl Theme {
+    /// Parses `light` or `dark`, ignoring case and surrounding spaces.
+    pub fn parse(text: &str) -> Option<Theme> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "light" => Some(Theme::Light),
+            "dark" => Some(Theme::Dark),
+            _ => None,
+        }
+    }
+
+    /// The word used in the settings file and in the settings window.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        }
+    }
+}
+
 /// The complete set of persisted settings. Times are the number of seconds since
 /// local midnight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +56,34 @@ pub struct Config {
     pub dark_at: i64,
     /// Whether automatic switching is on.
     pub enabled: bool,
+    /// What the light phase applies to applications and to Windows.
+    pub light_apps: Theme,
+    pub light_system: Theme,
+    /// What the dark phase applies to applications and to Windows.
+    pub dark_apps: Theme,
+    pub dark_system: Theme,
+}
+
+impl Config {
+    /// The theme to apply to applications during the phase: `true` for the light
+    /// phase, `false` for the dark one.
+    pub fn apps(&self, light: bool) -> Theme {
+        if light {
+            self.light_apps
+        } else {
+            self.dark_apps
+        }
+    }
+
+    /// The theme to apply to Windows itself during the phase, which may differ
+    /// from the app theme.
+    pub fn system(&self, light: bool) -> Theme {
+        if light {
+            self.light_system
+        } else {
+            self.dark_system
+        }
+    }
 }
 
 impl Default for Config {
@@ -38,6 +92,12 @@ impl Default for Config {
             light_at: DEFAULT_LIGHT_AT,
             dark_at: DEFAULT_DARK_AT,
             enabled: true,
+            // By default each phase applies the same theme to everything, so the
+            // two switch together.
+            light_apps: Theme::Light,
+            light_system: Theme::Light,
+            dark_apps: Theme::Dark,
+            dark_system: Theme::Dark,
         }
     }
 }
@@ -64,9 +124,14 @@ pub fn save(path: &Path, config: &Config) -> io::Result<()> {
 /// Parses the settings format. Returns `None` unless both switch points are
 /// present, valid and distinct.
 pub fn parse(text: &str) -> Option<Config> {
+    let default = Config::default();
     let mut light_at = None;
     let mut dark_at = None;
-    let mut enabled = true;
+    let mut enabled = default.enabled;
+    let mut light_apps = default.light_apps;
+    let mut light_system = default.light_system;
+    let mut dark_apps = default.dark_apps;
+    let mut dark_system = default.dark_system;
 
     for line in text.lines() {
         let line = line.split(['#', ';']).next().unwrap_or_default().trim();
@@ -83,6 +148,12 @@ pub fn parse(text: &str) -> Option<Config> {
                     enabled = flag;
                 }
             }
+            // The four theme settings are optional: an unrecognised value leaves
+            // the setting at its default rather than discarding the whole file.
+            "light_apps" => light_apps = Theme::parse(value).unwrap_or(light_apps),
+            "light_system" => light_system = Theme::parse(value).unwrap_or(light_system),
+            "dark_apps" => dark_apps = Theme::parse(value).unwrap_or(dark_apps),
+            "dark_system" => dark_system = Theme::parse(value).unwrap_or(dark_system),
             _ => {}
         }
     }
@@ -99,6 +170,10 @@ pub fn parse(text: &str) -> Option<Config> {
         light_at,
         dark_at,
         enabled,
+        light_apps,
+        light_system,
+        dark_apps,
+        dark_system,
     })
 }
 
@@ -109,6 +184,14 @@ pub fn render(config: &Config) -> String {
     let _ = writeln!(text, "light_at = {}", format_time_of_day(config.light_at));
     let _ = writeln!(text, "dark_at = {}", format_time_of_day(config.dark_at));
     let _ = writeln!(text, "enabled = {}", config.enabled);
+    text.push_str(
+        "# What each phase applies. \"apps\" is the app theme, \"system\" the\n\
+         # Windows theme; each is light or dark, so the two may differ.\n",
+    );
+    let _ = writeln!(text, "light_apps = {}", config.light_apps.as_str());
+    let _ = writeln!(text, "light_system = {}", config.light_system.as_str());
+    let _ = writeln!(text, "dark_apps = {}", config.dark_apps.as_str());
+    let _ = writeln!(text, "dark_system = {}", config.dark_system.as_str());
     text
 }
 
@@ -150,15 +233,64 @@ mod tests {
         assert_eq!(format_time_of_day(config.light_at), "07:00");
         assert_eq!(format_time_of_day(config.dark_at), "19:00");
         assert!(config.enabled);
+
+        // Both targets follow the phase, so apps and Windows switch together.
+        assert_eq!(config.apps(true), Theme::Light);
+        assert_eq!(config.system(true), Theme::Light);
+        assert_eq!(config.apps(false), Theme::Dark);
+        assert_eq!(config.system(false), Theme::Dark);
     }
 
     #[test]
     fn parses_a_complete_file() {
-        let config = parse("light_at = 07:30\ndark_at = 21:15\nenabled = false\n").unwrap();
+        let config = parse(
+            "light_at = 07:30\ndark_at = 21:15\nenabled = false\n\
+             light_apps = light\nlight_system = light\n\
+             dark_apps = dark\ndark_system = light\n",
+        )
+        .unwrap();
 
         assert_eq!(config.light_at, 7 * 3600 + 30 * 60);
         assert_eq!(config.dark_at, 21 * 3600 + 15 * 60);
         assert!(!config.enabled);
+        assert_eq!(config.apps(false), Theme::Dark);
+        assert_eq!(
+            config.system(false),
+            Theme::Light,
+            "dark apps, light Windows"
+        );
+    }
+
+    #[test]
+    fn the_four_theme_settings_are_optional_and_default_to_the_phase() {
+        let config = parse("light_at = 07:00\ndark_at = 19:00\n").unwrap();
+
+        assert_eq!(config.apps(true), Theme::Light);
+        assert_eq!(config.system(true), Theme::Light);
+        assert_eq!(config.apps(false), Theme::Dark);
+        assert_eq!(config.system(false), Theme::Dark);
+    }
+
+    #[test]
+    fn theme_setting_accepts_light_and_dark_ignoring_case_and_spacing() {
+        assert_eq!(Theme::parse("light"), Some(Theme::Light));
+        assert_eq!(Theme::parse("  DARK  "), Some(Theme::Dark));
+        assert_eq!(Theme::parse("LIGHT"), Some(Theme::Light));
+        for invalid in ["", "lite", "default", "true", "1"] {
+            assert_eq!(Theme::parse(invalid), None, "for {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn an_unrecognised_theme_leaves_that_setting_at_its_default() {
+        let text = "light_at = 07:00\ndark_at = 19:00\ndark_apps = maroon\n";
+        let config = parse(text).unwrap();
+
+        assert_eq!(
+            config.dark_apps,
+            Theme::Dark,
+            "the default for the dark phase"
+        );
     }
 
     #[test]
@@ -255,6 +387,10 @@ mod tests {
             light_at: 6 * 3600 + 5 * 60,
             dark_at: 22 * 3600 + 40 * 60,
             enabled: false,
+            light_apps: Theme::Light,
+            light_system: Theme::Dark,
+            dark_apps: Theme::Dark,
+            dark_system: Theme::Light,
         };
         let rendered = render(&config);
 
@@ -269,7 +405,13 @@ mod tests {
             "# Twilight settings. Times are local, in 24-hour HH:MM.\n\
              light_at = 07:00\n\
              dark_at = 19:00\n\
-             enabled = true\n"
+             enabled = true\n\
+             # What each phase applies. \"apps\" is the app theme, \"system\" the\n\
+             # Windows theme; each is light or dark, so the two may differ.\n\
+             light_apps = light\n\
+             light_system = light\n\
+             dark_apps = dark\n\
+             dark_system = dark\n"
         );
     }
 
@@ -291,6 +433,10 @@ mod tests {
             light_at: 8 * 3600 + 15 * 60,
             dark_at: 17 * 3600 + 45 * 60,
             enabled: true,
+            light_apps: Theme::Light,
+            light_system: Theme::Light,
+            dark_apps: Theme::Dark,
+            dark_system: Theme::Dark,
         };
         save(&path, &config).unwrap();
         assert_eq!(load(&path).unwrap(), config);

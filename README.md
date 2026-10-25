@@ -25,8 +25,9 @@ Twilight — Dark mode until 07:00
   timer for the next switch. Nothing runs in between.
 - Recalculates when the clock moves, when the time zone or daylight saving rules
   change, and after the machine wakes from sleep.
-- Reads and writes the same setting Windows itself uses, so the toggle in
-  Settings → Personalization stays in step.
+- Reads and writes the same settings Windows itself uses — the app theme and the
+  Windows theme — so the toggles in Settings → Personalization stay in step. The
+  two are set independently, so they can differ.
 - Needs no administrator rights and writes nothing outside your own user profile.
 
 There is no dashboard, no account, no telemetry, and no network access of any
@@ -74,17 +75,45 @@ The tray icon shows what is happening:
 
 ## Settings
 
-Settings are three lines of text in `%APPDATA%\Twilight\twilight.ini`:
+Settings live in `%APPDATA%\Twilight\twilight.ini`:
 
 ```ini
 # Twilight settings. Times are local, in 24-hour HH:MM.
 light_at = 07:00
 dark_at = 19:00
 enabled = true
+# What each phase applies. "apps" is the app theme, "system" the
+# Windows theme; each is light or dark, so the two may differ.
+light_apps = light
+light_system = light
+dark_apps = dark
+dark_system = dark
 ```
 
-You can edit the file directly; Twilight reads it at startup. The same values are
-available from the settings window in the tray menu.
+You can edit the file directly; Twilight reads it at startup.
+
+The settings window shows the two times and little else. **Preview** lends the
+theme to the desktop so you can see what you are choosing, trading the two phases
+back and forth each time it is pressed; whatever was in force goes back when the
+window closes, so nothing is committed until you save. Ticking **Choose app and
+Windows themes separately** reveals the app and Windows theme for each phase,
+which is the only part of the window most people never need. The box is already
+ticked when the file asks for a split.
+
+By default each phase applies the same theme to everything, so applications and
+Windows switch together. They need not: `apps` and `system` are chosen separately
+for each phase, so the two can disagree — dark applications with a light taskbar,
+for instance, and the taskbar following the schedule:
+
+```ini
+light_apps = light
+light_system = light
+dark_apps = dark
+dark_system = light
+```
+
+Each of the four values is `light` or `dark`. A value that is missing or
+unrecognised leaves that setting at its default, which is the phase itself.
 
 ## Building
 

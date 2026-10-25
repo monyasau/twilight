@@ -10,6 +10,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
 
+use twilight::config::Theme;
+
 use super::registry::Key;
 use super::win32::to_wide;
 
@@ -27,28 +29,42 @@ const DARK: u32 = 0;
 /// The message payload that asks applications to reload their theme colours.
 const IMMERSIVE_COLOR_SET: &str = "ImmersiveColorSet";
 
-/// Applies a theme to both applications and the shell.
-pub fn apply(light: bool) -> io::Result<()> {
-    let value = if light { LIGHT } else { DARK };
-
-    // Both values are written together: the shell uses one and applications use
-    // the other, and letting them disagree looks like a broken theme.
+/// Applies a theme to applications and to the shell.
+///
+/// The two are independent: Windows lets the app theme and the Windows theme
+/// differ, and so does Twilight, so `apps` and `system` may be any combination.
+/// Both are written together so the pair is never seen half-updated.
+pub fn apply(apps: Theme, system: Theme) -> io::Result<()> {
     let personalize = Key::open(PERSONALIZE_KEY)?;
-    personalize.set_u32(APPS_USE_LIGHT_THEME, value)?;
-    personalize.set_u32(SYSTEM_USES_LIGHT_THEME, value)?;
+    personalize.set_u32(APPS_USE_LIGHT_THEME, value(apps))?;
+    personalize.set_u32(SYSTEM_USES_LIGHT_THEME, value(system))?;
     drop(personalize);
 
     broadcast_settings_change();
     Ok(())
 }
 
-/// The theme applications are currently set to, if the setting can be read.
-pub fn current() -> Option<bool> {
+/// The app and Windows themes currently in force, if both can be read.
+pub fn current() -> Option<(Theme, Theme)> {
     let personalize = Key::open(PERSONALIZE_KEY).ok()?;
-    personalize
-        .get_u32(APPS_USE_LIGHT_THEME)
-        .ok()
-        .map(|value| value != DARK)
+    let apps = theme(personalize.get_u32(APPS_USE_LIGHT_THEME).ok()?);
+    let system = theme(personalize.get_u32(SYSTEM_USES_LIGHT_THEME).ok()?);
+    Some((apps, system))
+}
+
+fn value(theme: Theme) -> u32 {
+    match theme {
+        Theme::Light => LIGHT,
+        Theme::Dark => DARK,
+    }
+}
+
+fn theme(value: u32) -> Theme {
+    if value == DARK {
+        Theme::Dark
+    } else {
+        Theme::Light
+    }
 }
 
 /// Tells every top-level window that the immersive colour set changed. Without

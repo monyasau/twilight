@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
-use twilight::config::{self, Config};
+use twilight::config::{self, Config, Theme};
 use twilight::schedule::{self, Plan};
 
 use self::tray::{Command, Tray, WM_TRAY_ICON};
@@ -57,8 +57,9 @@ struct App {
     window: HWND,
     config: Config,
     tray: Tray,
-    /// The theme currently applied, or `None` before the first attempt.
-    light: Option<bool>,
+    /// The app and Windows themes currently applied, or `None` before the first
+    /// attempt.
+    applied: Option<(Theme, Theme)>,
     plan: Option<Plan>,
     settings_open: bool,
     /// The last failure, shown in place of the status until it is resolved.
@@ -135,19 +136,24 @@ pub fn run() -> Result<(), String> {
             window,
             config: stored.unwrap_or_default(),
             tray,
-            light: theme::current(),
+            applied: theme::current(),
             plan: None,
             settings_open: false,
             error: None,
         });
     });
 
+    // The schedule is applied and the timer armed before anything can ask to
+    // change the theme. `refresh` re-asserts the schedule whenever the settings
+    // change, so on a first run this has to happen before the window opens, or
+    // the first preview would be overwritten the moment it was applied.
+    refresh();
+
     // On a first run the settings window opens once, with the defaults filled in,
     // so the switch points can be adjusted straight away.
     if stored.is_none() {
         open_settings();
     }
-    refresh();
 
     message_loop()
 }
@@ -224,11 +230,12 @@ fn refresh() {
         config.dark_at,
     );
 
-    if state(|app| app.light != Some(plan.light)).unwrap_or(false) {
-        // The recorded theme is updated first, so the settings-changed message
+    let themes = (config.apps(plan.light), config.system(plan.light));
+    if state(|app| app.applied != Some(themes)).unwrap_or(false) {
+        // The recorded themes are updated first, so the settings-changed message
         // that `apply` broadcasts cannot lead back here and loop.
-        state(|app| app.light = Some(plan.light));
-        let failure = theme::apply(plan.light).err();
+        state(|app| app.applied = Some(themes));
+        let failure = theme::apply(themes.0, themes.1).err();
         state(|app| app.error = failure.map(|error| error.to_string()));
     }
 
