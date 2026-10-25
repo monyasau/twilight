@@ -1,0 +1,43 @@
+[package]
+name = "twilight"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Switches Windows between light and dark mode at two times of day."
+license = "MIT"
+readme = "README.md"
+categories = ["command-line-utilities", "os::windows-apis"]
+keywords = ["windows", "dark-mode", "light-mode", "theme", "tray"]
+
+[[bin]]
+name = "twilight"
+path = "src/main.rs"
+
+[lib]
+name = "twilight"
+path = "src/lib.rs"
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+incremental = false

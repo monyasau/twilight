@@ -1,0 +1,67 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache build artefacts
+        uses: Swatinem/rust-cache@v2
+
+      # The release profile links the C runtime statically, so the executable
+      # needs no redistributable on the target machine.
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Check that the executable is standalone
+        shell: pwsh
+        run: |
+          $exe = "target/release/twilight.exe"
+          if (-not (Test-Path $exe)) { throw "the executable was not produced" }
+
+          $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
+          foreach ($dll in 'vcruntime140.dll', 'msvcp140.dll', 'ucrtbase.dll') {
+            if ($text.Contains($dll)) { throw "$exe depends on $dll" }
+          }
+
+          $size = (Get-Item $exe).Length
+          "twilight.exe is {0:N0} bytes with no C runtime dependency" -f $size
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      # The installer reads its version from the executable above, so it has to
+      # run after the build.
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\twilight.iss
+          if ($LASTEXITCODE -ne 0) { throw "the installer did not compile" }
+
+          $setup = Get-Item dist/TwilightSetup.exe
+          "TwilightSetup.exe is {0:N0} bytes" -f $setup.Length
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/release/twilight.exe
+            dist/TwilightSetup.exe
+          generate_release_notes: true
+          draft: false

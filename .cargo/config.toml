@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Link the C runtime statically so the release binary is a single file that runs
+# on a clean Windows installation without any redistributable.
+rustflags = ["-C", "target-feature=+crt-static"]
