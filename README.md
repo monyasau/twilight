@@ -92,13 +92,20 @@ dark_system = dark
 
 You can edit the file directly; Twilight reads it at startup.
 
-The settings window shows the two times and little else. **Preview** lends the
-theme to the desktop so you can see what you are choosing, trading the two phases
-back and forth each time it is pressed; whatever was in force goes back when the
-window closes, so nothing is committed until you save. Ticking **Choose app and
-Windows themes separately** reveals the app and Windows theme for each phase,
-which is the only part of the window most people never need. The box is already
-ticked when the file asks for a split.
+The settings window opens on the day itself: a strip showing when light mode runs
+and when dark mode does, a marker where the clock has got to, and each switch time
+as a grip you can drag along it. The arrow keys move the selected grip, up and down
+swap between the two, and holding shift moves a minute at a time instead of a
+quarter of an hour. The strip reads its times the way a clock face does, `7:00 AM`
+and `7:00 PM` rather than `07:00` and `19:00`. The times are repeated as fields
+underneath, which stay in 24-hour `HH:MM` and are the exact way to set them.
+
+**Preview** lends the theme to the desktop so you can see what you are choosing,
+trading the two phases back and forth each time it is pressed; whatever was in
+force goes back when the window closes, so nothing is committed until you save.
+Ticking **Choose app and Windows themes separately** reveals the app and Windows
+theme for each phase, which is the only part of the window most people never need.
+The box is already ticked when the file asks for a split.
 
 By default each phase applies the same theme to everything, so applications and
 Windows switch together. They need not: `apps` and `system` are chosen separately

@@ -9,6 +9,7 @@ mod icon;
 mod registry;
 mod settings;
 mod theme;
+mod timeline;
 mod tray;
 mod win32;
 

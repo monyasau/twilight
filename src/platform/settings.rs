@@ -3,10 +3,14 @@
 //! This is plain Win32 rather than a dialog resource, so the executable stays a
 //! single file with no resource script to maintain.
 //!
-//! The window shows the two switch times and nothing else by default. Wanting a
-//! different theme in applications than in Windows is the exception rather than
-//! the rule, so that choice hides behind a checkbox; ticking it grows the window
-//! by one row per phase.
+//! The window leads with the day itself: a strip showing when each theme runs,
+//! with the two switch times as grips that can be dragged. The times are repeated
+//! as text fields below, because a field is what makes them exact and reachable
+//! from the keyboard.
+//!
+//! Everything else is optional. Wanting a different theme in applications than in
+//! Windows is the exception rather than the rule, so that choice hides behind a
+//! checkbox; ticking it grows the window by one row per phase.
 
 use std::ffi::c_void;
 use std::fmt::Write as _;
@@ -22,17 +26,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK,
     BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CREATESTRUCTW, ES_AUTOHSCROLL, GWLP_USERDATA, IDCANCEL, IDC_ARROW,
-    IDOK, MB_ICONWARNING, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_SETFOCUS, WM_SETFONT,
-    WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CB_GETCURSEL, CB_SETCURSEL, CREATESTRUCTW, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, HWND_TOP,
+    IDCANCEL, IDC_ARROW, IDOK, MB_ICONWARNING, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_SETFOCUS, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use twilight::config::{self, Config, Theme};
 use twilight::schedule;
 
 use super::theme;
+use super::timeline;
 use super::win32;
 use super::win32::to_wide;
 
@@ -43,10 +48,10 @@ const WINDOW_EXTENDED_STYLE: u32 = WS_EX_DLGMODALFRAME;
 
 /// The client width, in pixels at the default dots per inch. The height depends
 /// on whether the optional rows are on show.
-const CLIENT_WIDTH: i32 = 340;
+const CLIENT_WIDTH: i32 = 400;
 
 /// The layout, in client coordinates.
-const MARGIN: i32 = 16;
+const MARGIN: i32 = 20;
 const LABEL_WIDTH: i32 = 90;
 const INPUT_HEIGHT: i32 = 24;
 /// The dropped-down extent of a theme combo. The closed control is a single row
@@ -54,14 +59,18 @@ const INPUT_HEIGHT: i32 = 24;
 const COMBO_HEIGHT: i32 = 120;
 const BUTTON_WIDTH: i32 = 88;
 const BUTTON_HEIGHT: i32 = 30;
-/// Room for the two lines of explanatory text under the switch times.
-const HINT_HEIGHT: i32 = 38;
+/// Where the strip sits, above the switch times it stands for.
+const STRIP_Y: i32 = 18;
+/// Room for the explanatory text, which gains a line when the optional rows are
+/// showing and have to be explained.
+const HINT_HEIGHT: i32 = 20;
+const HINT_HEIGHT_ADVANCED: i32 = 38;
 /// The vertical space one phase's optional "Apps"/"System" row takes up.
 const OPTION_ROW: i32 = 29;
 /// The distance from one row of controls to the next.
 const ROW_GAP: i32 = 30;
-/// Where the checkbox sits, above the switch times.
-const ADVANCED_Y: i32 = 18;
+/// Where the checkbox sits, between the strip and the first switch time.
+const ADVANCED_Y: i32 = STRIP_Y + timeline::HEIGHT + 14;
 
 /// Saving and cancelling use the standard identifiers, which is what gives the
 /// window Enter and Escape handling through `IsDialogMessage`.
@@ -80,6 +89,7 @@ const ID_DARK_SYSTEM_LABEL: i32 = 111;
 const ID_DARK_SYSTEM: i32 = 112;
 const ID_ADVANCED: i32 = 113;
 const ID_PREVIEW: i32 = 114;
+const ID_TIMELINE: i32 = 115;
 
 /// The combo box items, in the order `select_theme` and `read_theme` assume.
 const THEMES: [(Theme, &str); 2] = [(Theme::Light, "Light"), (Theme::Dark, "Dark")];
@@ -97,6 +107,7 @@ const DC_HASDEFID: isize = 0x534B;
 /// Every control in the window, kept so the layout can be applied again when the
 /// optional rows appear or disappear.
 struct Fields {
+    timeline: HWND,
     advanced: HWND,
     light_label: HWND,
     light_time: HWND,
@@ -136,6 +147,7 @@ struct State {
 /// Where every control sits, in client coordinates, for one level of detail.
 #[derive(Clone, Copy)]
 struct Layout {
+    strip_y: i32,
     light_label_y: i32,
     light_input_y: i32,
     light_option_label_y: i32,
@@ -145,13 +157,17 @@ struct Layout {
     dark_option_label_y: i32,
     dark_option_y: i32,
     hint_y: i32,
+    hint_height: i32,
     button_y: i32,
     client_height: i32,
 }
 
 impl Layout {
     fn new(advanced: bool) -> Layout {
-        let mut y = ADVANCED_Y + 34;
+        // The strip comes first, then the checkbox, then the switch times. The
+        // checkbox keeps its place while the optional rows grow the window, so
+        // the times are what move.
+        let mut y = ADVANCED_Y + 20 + 10;
         let light_label_y = y;
         let light_input_y = y - 3;
         y += ROW_GAP;
@@ -171,9 +187,15 @@ impl Layout {
         }
 
         let hint_y = y + 9;
-        let button_y = hint_y + HINT_HEIGHT + 12;
+        let hint_height = if advanced {
+            HINT_HEIGHT_ADVANCED
+        } else {
+            HINT_HEIGHT
+        };
+        let button_y = hint_y + hint_height + 12;
 
         Layout {
+            strip_y: STRIP_Y,
             light_label_y,
             light_input_y,
             light_option_label_y,
@@ -183,6 +205,7 @@ impl Layout {
             dark_option_label_y,
             dark_option_y,
             hint_y,
+            hint_height,
             button_y,
             client_height: button_y + BUTTON_HEIGHT + MARGIN,
         }
@@ -246,6 +269,7 @@ pub fn edit(parent: HWND, current: Config) -> Option<Config> {
     select_theme(fields.light_system, current.light_system);
     select_theme(fields.dark_apps, current.dark_apps);
     select_theme(fields.dark_system, current.dark_system);
+    timeline::set_times(fields.timeline, current.light_at, current.dark_at);
 
     unsafe {
         ShowWindow(window, SW_SHOW);
@@ -306,6 +330,7 @@ fn register_class() {
     if REGISTERED.load(Ordering::Relaxed) {
         return;
     }
+    timeline::register();
     let class = to_wide(CLASS_NAME);
     let window_class = WNDCLASSW {
         style: 0,
@@ -348,6 +373,10 @@ unsafe extern "system" fn window_proc(
                 }
                 ID_PREVIEW => preview(window),
                 ID_ADVANCED => set_advanced(window),
+                // Dragging a grip on the strip.
+                ID_TIMELINE if notification == timeline::CHANGED => sync_from_timeline(window),
+                // Typing a time into one of the fields.
+                ID_LIGHT | ID_DARK if notification == EN_CHANGE => push_to_timeline(window),
                 // While a preview is up, choosing another theme shows it at once.
                 ID_LIGHT_APPS | ID_LIGHT_SYSTEM | ID_DARK_APPS | ID_DARK_SYSTEM
                     if notification == CBN_SELCHANGE =>
@@ -394,6 +423,11 @@ fn create_controls(window: HWND, lparam: LPARAM) {
     // Every control is created at nothing and placed by `place_controls`, so
     // there is one description of the layout rather than two that can drift.
     let fields = unsafe { &mut (*state).fields };
+    fields.timeline = timeline::create(window, ID_TIMELINE);
+    if !fields.timeline.is_null() {
+        let font: HGDIOBJ = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+        unsafe { SendMessageW(fields.timeline, WM_SETFONT, font as usize, 1) };
+    }
     fields.advanced = control(
         window,
         "BUTTON",
@@ -444,6 +478,49 @@ fn create_controls(window: HWND, lparam: LPARAM) {
         check(fields.advanced, true);
     }
     place_controls(window);
+    set_tab_order(fields);
+}
+
+/// Puts the controls in the order the tab key should walk them.
+///
+/// `IsDialogMessage` follows the z-order, and a control created later sits above
+/// one created earlier, so the order has to be stated rather than left to fall
+/// out of the order things happen to be created in.
+fn set_tab_order(fields: &Fields) {
+    let order = [
+        fields.timeline,
+        fields.advanced,
+        fields.light_time,
+        fields.light_apps,
+        fields.light_system,
+        fields.dark_time,
+        fields.dark_apps,
+        fields.dark_system,
+        fields.preview,
+        fields.save,
+        fields.cancel,
+    ];
+
+    // Each control is placed directly below the one before it, which puts the
+    // first at the top of the z-order and so first in the tab order.
+    let mut above = HWND_TOP;
+    for control in order {
+        if control.is_null() {
+            continue;
+        }
+        unsafe {
+            SetWindowPos(
+                control,
+                above,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+        above = control;
+    }
 }
 
 /// Puts every control where the current level of detail wants it, and shows or
@@ -461,8 +538,8 @@ fn place_controls(window: HWND) {
     let option_x = MARGIN + 16;
     let option_label_width = 44;
     let option_combo_x = option_x + option_label_width + 8;
-    let option_combo_width = 88;
-    let system_x = 184;
+    let option_combo_width = 96;
+    let system_x = 198;
     let system_label_width = 56;
     let system_combo_x = system_x + system_label_width + 8;
     let system_combo_width = CLIENT_WIDTH - MARGIN - system_combo_x;
@@ -470,6 +547,13 @@ fn place_controls(window: HWND) {
     let save_x = CLIENT_WIDTH - 2 * MARGIN - 2 * BUTTON_WIDTH - 8;
     let cancel_x = CLIENT_WIDTH - MARGIN - BUTTON_WIDTH;
 
+    place(
+        fields.timeline,
+        MARGIN,
+        layout.strip_y,
+        full_width,
+        timeline::HEIGHT,
+    );
     place(fields.advanced, MARGIN, ADVANCED_Y, full_width, 20);
     place(
         fields.light_label,
@@ -555,7 +639,13 @@ fn place_controls(window: HWND) {
         system_combo_width,
         COMBO_HEIGHT,
     );
-    place(fields.hint, MARGIN, layout.hint_y, full_width, HINT_HEIGHT);
+    place(
+        fields.hint,
+        MARGIN,
+        layout.hint_y,
+        full_width,
+        layout.hint_height,
+    );
     place(
         fields.preview,
         MARGIN,
@@ -697,6 +787,53 @@ fn scheduled_light(config: &Config) -> bool {
         config.dark_at,
     )
     .light
+}
+
+/// Copies the strip's times into the text fields after a grip has been moved.
+///
+/// Both sides report every change, so each only writes when the value it holds is
+/// genuinely different. That is what keeps the pair from passing the same time
+/// back and forth for ever.
+fn sync_from_timeline(window: HWND) {
+    let Some(state) = state_of(window) else {
+        return;
+    };
+    let fields = unsafe { &(*state).fields };
+    let Some((light_at, dark_at)) = timeline::times(fields.timeline) else {
+        return;
+    };
+
+    let light = config::format_time_of_day(light_at);
+    let dark = config::format_time_of_day(dark_at);
+    if read_text(fields.light_time) != light {
+        set_text(fields.light_time, &light);
+    }
+    if read_text(fields.dark_time) != dark {
+        set_text(fields.dark_time, &dark);
+    }
+
+    if unsafe { (*state).previewing }.is_some() {
+        show_preview(window);
+    }
+}
+
+/// Carries a typed time over to the strip.
+///
+/// Both fields have to name a real time before either is taken, so a half typed
+/// time leaves the strip where it is rather than making it jump.
+fn push_to_timeline(window: HWND) {
+    let Some(state) = state_of(window) else {
+        return;
+    };
+    let fields = unsafe { &(*state).fields };
+    let light = config::parse_time_of_day(&read_text(fields.light_time));
+    let dark = config::parse_time_of_day(&read_text(fields.dark_time));
+
+    if let (Some(light_at), Some(dark_at)) = (light, dark) {
+        if light_at != dark_at {
+            timeline::set_times(fields.timeline, light_at, dark_at);
+        }
+    }
 }
 
 fn update_hint(window: HWND) {
