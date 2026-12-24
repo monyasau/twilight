@@ -1,5 +1,7 @@
 # Twilight
 
+Website: https://monyasau.github.io/twilight/
+
 Twilight switches Windows between light mode and dark mode at two times of day
 that you choose: light mode at 07:00 and dark mode at 19:00 by default.
 
@@ -127,7 +129,7 @@ unrecognised leaves that setting at its default, which is the phase itself.
 You need Windows and the Rust stable toolchain with the MSVC target:
 
 ```powershell
-git clone https://github.com/<your-account>/twilight.git
+git clone https://github.com/monyasau/twilight.git
 cd twilight
 cargo build --release
 ```

@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Twilight — light mode by day, dark mode by night</title>
+<meta name="description" content="Twilight switches Windows between light and dark mode at two times of day you choose. One tiny tray app. No polling, no network, no admin rights.">
+<link rel="icon" href="favicon.ico">
+<style>
+  :root {
+    --day-top: #8ec5ff; --day-bot: #fde6c4;
+    --dusk-top: #1b1f3b; --dusk-bot: #5b3a6e;
+    --ink: #13152a; --ink-soft: #4a4e6b; --paper: #fbfaf7; --line: #e4e1da;
+    --accent: #f08a4b; --night: #12142a;
+    --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; font: 17px/1.6 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: var(--ink); background: var(--paper); }
+  a { color: inherit; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
+
+  /* Hero: the sky follows the slider */
+  .hero { position: relative; overflow: hidden; color: var(--ink); transition: color .6s; }
+  .sky { position: absolute; inset: 0; z-index: -1; }
+  .sky .day, .sky .dusk { position: absolute; inset: 0; transition: opacity .6s; }
+  .sky .day { background: linear-gradient(180deg, var(--day-top), var(--day-bot)); }
+  .sky .dusk { background: linear-gradient(180deg, var(--dusk-top), var(--dusk-bot)); opacity: 0; }
+  .hero.is-dark { color: #f3eefc; }
+  .hero.is-dark .sky .dusk { opacity: 1; }
+  .orb { position: absolute; width: 120px; height: 120px; border-radius: 50%; right: 12%; top: 90px;
+         background: radial-gradient(circle at 40% 40%, #fff6d6, #ffc46b 60%, #f08a4b); box-shadow: 0 0 80px #ffd38a; transition: all .6s; }
+  .hero.is-dark .orb { background: radial-gradient(circle at 35% 35%, #fff, #d9dcf3 60%, #9aa0c7); box-shadow: 0 0 60px #6c6fa8; transform: scale(.7); }
+
+  nav { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 19px; text-decoration: none; }
+  .brand img { width: 28px; height: 28px; }
+  nav .links a { margin-left: 22px; text-decoration: none; opacity: .8; font-size: 15px; }
+  nav .links a:hover { opacity: 1; }
+
+  .hero-body { padding: 70px 0 90px; max-width: 620px; }
+  h1 { font-size: clamp(40px, 6vw, 64px); line-height: 1.04; letter-spacing: -.025em; margin: 0 0 18px; font-weight: 700; }
+  .lede { font-size: 20px; margin: 0 0 32px; opacity: .85; max-width: 540px; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 13px 22px; border-radius: 10px; font-weight: 600; text-decoration: none; font-size: 16px; }
+  .btn.primary { background: var(--ink); color: #fff; }
+  .hero.is-dark .btn.primary { background: #fff; color: var(--ink); }
+  .btn.ghost { border: 1.5px solid currentColor; opacity: .85; }
+  .fine { font-size: 14px; opacity: .7; margin-top: 14px; }
+
+  /* The draggable day strip */
+  .demo { margin-top: 56px; background: rgba(255,255,255,.55); backdrop-filter: blur(10px); border-radius: 16px; padding: 20px 22px 18px; max-width: 620px; color: var(--ink); box-shadow: 0 10px 40px rgba(19,21,42,.12); }
+  .hero.is-dark .demo { background: rgba(20,22,45,.6); color: #f3eefc; }
+  .demo-head { display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 12px; }
+  .demo-head b { font-weight: 600; }
+  .strip { position: relative; height: 38px; border-radius: 8px; background: var(--night); overflow: hidden; touch-action: none; cursor: pointer; }
+  .strip .lit { position: absolute; top: 0; bottom: 0; background: linear-gradient(90deg, #ffd38a, #fff1cf 50%, #ffd38a); }
+  .strip .now { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--accent); box-shadow: 0 0 0 2px rgba(240,138,75,.25); pointer-events: none; }
+  .ticks { display: flex; justify-content: space-between; font: 12px var(--mono); opacity: .6; margin-top: 6px; }
+  .demo input[type=range] { width: 100%; margin-top: 14px; accent-color: var(--accent); }
+  .demo label { font-size: 13px; opacity: .75; }
+
+  section { padding: 84px 0; }
+  h2 { font-size: 34px; letter-spacing: -.02em; margin: 0 0 14px; line-height: 1.15; }
+  .kicker { font: 600 13px var(--mono); text-transform: uppercase; letter-spacing: .12em; color: var(--accent); margin-bottom: 10px; }
+  .sub { color: var(--ink-soft); max-width: 640px; margin: 0 0 40px; font-size: 18px; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 18px; }
+  .card { border: 1px solid var(--line); border-radius: 14px; padding: 22px; background: #fff; }
+  .card h3 { margin: 0 0 6px; font-size: 17px; }
+  .card p { margin: 0; color: var(--ink-soft); font-size: 15.5px; }
+  .card .ic { font-size: 22px; margin-bottom: 10px; display: block; }
+
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 44px; align-items: center; }
+  @media (max-width: 800px) { .split { grid-template-columns: 1fr; } .orb { display: none; } }
+
+  .tray { background: #202020; color: #eee; border-radius: 10px; padding: 6px; font: 14px "Segoe UI", system-ui, sans-serif; box-shadow: 0 18px 50px rgba(0,0,0,.25); max-width: 340px; }
+  .tray div { padding: 8px 14px; border-radius: 6px; }
+  .tray .hd { color: #aaa; font-size: 13px; }
+  .tray .sep { height: 1px; background: #3a3a3a; padding: 0; margin: 4px 8px; }
+  .tray .it:hover { background: #2f2f2f; }
+  .tray .ck { display: inline-block; width: 22px; color: #9fd0ff; }
+
+  pre { background: var(--night); color: #e6e4f5; border-radius: 12px; padding: 20px 22px; overflow-x: auto; font: 14px/1.65 var(--mono); margin: 0; }
+  pre .c { color: #8a8fb5; } pre .k { color: #ffc46b; } pre .v { color: #9fd0ff; }
+  code { font-family: var(--mono); font-size: .92em; background: #efede7; padding: 1px 6px; border-radius: 5px; }
+
+  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: #fff; }
+  .facts div { padding: 22px; border-right: 1px solid var(--line); }
+  .facts div:last-child { border-right: 0; }
+  .facts b { display: block; font-size: 28px; letter-spacing: -.02em; }
+  .facts span { color: var(--ink-soft); font-size: 14px; }
+
+  .install { background: linear-gradient(180deg, var(--dusk-top), #2b2450); color: #f3eefc; }
+  .install .sub { color: #c9c3e3; }
+  .install .card { background: rgba(255,255,255,.06); border-color: rgba(255,255,255,.12); }
+  .install .card p { color: #c9c3e3; }
+  .install .btn.primary { background: #fff; color: var(--ink); }
+  .install code { background: rgba(255,255,255,.1); }
+
+  footer { padding: 34px 0; font-size: 14px; color: var(--ink-soft); }
+  footer .wrap { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+</style>
+</head>
+<body>
+
+<header class="hero" id="hero">
+  <div class="sky"><div class="day"></div><div class="dusk"></div></div>
+  <div class="orb" aria-hidden="true"></div>
+  <div class="wrap">
+    <nav>
+      <a class="brand" href="#"><img src="favicon.ico" alt="">Twilight</a>
+      <div class="links">
+        <a href="#features">Features</a>
+        <a href="#settings">Settings</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/monyasau/twilight">GitHub</a>
+      </div>
+    </nav>
+    <div class="hero-body">
+      <h1>Light by day.<br>Dark by night.</h1>
+      <p class="lede">Twilight switches Windows between light and dark mode at two times you choose. It's one small tray app that sets the theme and then sleeps until the next switch.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/monyasau/twilight/releases/latest/download/TwilightSetup.exe">Download for Windows</a>
+        <a class="btn ghost" href="https://github.com/monyasau/twilight">View source</a>
+      </div>
+      <p class="fine">Windows 10 &amp; 11 (x64) · Free and open source (MIT) · No admin rights needed</p>
+
+      <div class="demo" aria-label="Interactive preview of the schedule">
+        <div class="demo-head"><span>Drag the clock through the day</span><b id="status">Twilight — Light mode until 19:00</b></div>
+        <div class="strip" id="strip"><div class="lit" id="lit"></div><div class="now" id="now"></div></div>
+        <div class="ticks"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>
+        <label for="clock">Time of day: <span id="clockText">12:00</span></label>
+        <input type="range" id="clock" min="0" max="1439" step="15" value="720">
+      </div>
+    </div>
+  </div>
+</header>
+
+<section id="features">
+  <div class="wrap">
+    <div class="kicker">What it does</div>
+    <h2>Sets the theme, then gets out of the way.</h2>
+    <p class="sub">There's no dashboard, no account, no telemetry and no network access. Twilight works out when the next switch is due and sets one timer for it.</p>
+    <div class="grid">
+      <div class="card"><span class="ic">⏱</span><h3>One timer, no polling</h3><p>When it starts it applies the right theme, then waits for the next switch. Nothing runs in between.</p></div>
+      <div class="card"><span class="ic">🌍</span><h3>Keeps up with the clock</h3><p>It recalculates when the clock changes, when the time zone or daylight saving rules change, and when the machine wakes from sleep.</p></div>
+      <div class="card"><span class="ic">🎚</span><h3>Uses Windows' own settings</h3><p>It writes the same app and Windows theme values Windows uses, so the toggles in Settings → Personalization stay in step.</p></div>
+      <div class="card"><span class="ic">🔒</span><h3>Stays in your profile</h3><p>It needs no administrator rights and writes nothing outside your user profile. It never connects to the network.</p></div>
+    </div>
+  </div>
+</section>
+
+<section style="padding-top:0">
+  <div class="wrap split">
+    <div>
+      <div class="kicker">In the tray</div>
+      <h2>See what it's doing at a glance.</h2>
+      <p class="sub" style="margin-bottom:0">Right-click the tray icon to see the current theme and the next switch, pause automatic switching, open the settings or set Twilight to start with Windows.</p>
+    </div>
+    <div class="tray" role="img" aria-label="Twilight tray menu">
+      <div class="hd">Twilight — Dark mode until 07:00</div>
+      <div class="sep"></div>
+      <div class="it"><span class="ck">✓</span>Automatic switching</div>
+      <div class="it"><span class="ck"></span>Settings…</div>
+      <div class="it"><span class="ck">✓</span>Start with Windows</div>
+      <div class="sep"></div>
+      <div class="it"><span class="ck"></span>Quit</div>
+    </div>
+  </div>
+</section>
+
+<section id="settings" style="background:#f3f1ec">
+  <div class="wrap split">
+    <div>
+      <div class="kicker">Settings</div>
+      <h2>Works with the defaults. Change anything you like.</h2>
+      <p class="sub">Light at 07:00 and dark at 19:00 out of the box. The settings window shows the day as a strip with a grip for each switch time; drag the grips or use the arrow keys. <b>Preview</b> lets you try a theme before you save it.</p>
+      <p class="sub" style="margin-bottom:0">You can also set the app theme and the Windows theme separately for each phase, for example dark apps with a light taskbar.</p>
+    </div>
+    <pre><span class="c"># %APPDATA%\Twilight\twilight.ini</span>
+<span class="k">light_at</span> = <span class="v">07:00</span>
+<span class="k">dark_at</span>  = <span class="v">19:00</span>
+<span class="k">enabled</span>  = <span class="v">true</span>
+
+<span class="c"># "apps" is the app theme, "system"
+# the Windows theme. They can differ.</span>
+<span class="k">light_apps</span>   = <span class="v">light</span>
+<span class="k">light_system</span> = <span class="v">light</span>
+<span class="k">dark_apps</span>    = <span class="v">dark</span>
+<span class="k">dark_system</span>  = <span class="v">light</span></pre>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="kicker">Small</div>
+    <h2>A single statically linked executable.</h2>
+    <p class="sub">It's written in Rust against the Win32 API, with no runtime to install and no redistributable.</p>
+    <div class="facts">
+      <div><b>~280 KB</b><span>executable size</span></div>
+      <div><b>0</b><span>network connections</span></div>
+      <div><b>0</b><span>admin prompts</span></div>
+      <div><b>1</b><span>timer armed at a time</span></div>
+    </div>
+  </div>
+</section>
+
+<section class="install" id="install">
+  <div class="wrap">
+    <div class="kicker" style="color:#ffc46b">Install</div>
+    <h2>Two ways to get it.</h2>
+    <p class="sub">Both work on Windows 10 and 11 (x64).</p>
+    <div class="grid">
+      <div class="card">
+        <h3>Installer</h3>
+        <p>Installs for the current user only, with no elevation prompt. It can add Twilight to startup and put a shortcut on the desktop. Uninstall it from Settings → Apps.</p>
+        <p style="margin-top:16px"><a class="btn primary" href="https://github.com/monyasau/twilight/releases/latest/download/TwilightSetup.exe">TwilightSetup.exe</a></p>
+      </div>
+      <div class="card">
+        <h3>Portable</h3>
+        <p>One file you can run from anywhere. Right-click the tray icon and choose <b>Start with Windows</b> to have it start at sign-in.</p>
+        <p style="margin-top:16px"><a class="btn ghost" href="https://github.com/monyasau/twilight/releases/latest/download/twilight.exe">twilight.exe</a></p>
+      </div>
+      <div class="card">
+        <h3>Build from source</h3>
+        <p>You need the Rust stable toolchain with the MSVC target.</p>
+        <p style="margin-top:12px"><code>cargo build --release</code></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>Twilight · MIT licence</span>
+    <span><a href="https://github.com/monyasau/twilight">Source</a> · <a href="https://github.com/monyasau/twilight/releases">Releases</a> · <a href="https://github.com/monyasau/twilight/issues">Issues</a></span>
+  </div>
+</footer>
+
+<script>
+  // Mirrors the app's rule: light between light_at and dark_at (either order), else dark.
+  const LIGHT = 7 * 60, DARK = 19 * 60;
+  const hero = document.getElementById('hero'), clock = document.getElementById('clock');
+  const strip = document.getElementById('strip'), lit = document.getElementById('lit'), now = document.getElementById('now');
+  const status = document.getElementById('status'), clockText = document.getElementById('clockText');
+  const hhmm = m => String(Math.floor(m / 60) % 24).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+  lit.style.left = (LIGHT / 1440 * 100) + '%';
+  lit.style.width = ((DARK - LIGHT) / 1440 * 100) + '%';
+  function render() {
+    const t = +clock.value, light = t >= LIGHT && t < DARK;
+    hero.classList.toggle('is-dark', !light);
+    now.style.left = (t / 1440 * 100) + '%';
+    clockText.textContent = hhmm(t);
+    status.textContent = light ? 'Twilight — Light mode until ' + hhmm(DARK) : 'Twilight — Dark mode until ' + hhmm(LIGHT);
+  }
+  function fromPointer(e) {
+    const r = strip.getBoundingClientRect();
+    const m = Math.max(0, Math.min(1439, Math.round((e.clientX - r.left) / r.width * 1440 / 15) * 15));
+    clock.value = m; render();
+  }
+  strip.addEventListener('pointerdown', e => { strip.setPointerCapture(e.pointerId); fromPointer(e); });
+  strip.addEventListener('pointermove', e => { if (e.buttons) fromPointer(e); });
+  clock.addEventListener('input', render);
+  const d = new Date(); clock.value = Math.round((d.getHours() * 60 + d.getMinutes()) / 15) * 15 % 1440;
+  render();
+</script>
+</body>
+</html>
