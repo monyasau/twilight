@@ -10,15 +10,19 @@ the right theme, then sleeps until the next switch — it does not poll, and it
 never talks to the network.
 
 ```
-Tray menu
-─────────────────────────────
-Twilight — Dark mode until 07:00
-─────────────────────────────
-✓ Automatic switching
+Tray flyout
+──────────────────────────────────────
+◐ Twilight                           ⚙
+☾ Dark mode
+  Light at 7:00 AM, in 8h 12m
+  ▬▬▬▬▬▬▬▬━━━━━━━━━━━━━━━━━▬▬▬▬▬▬▬
+  12 AM   6 AM   12 PM   6 PM   12 AM
+  [ Light for now ]  [ Skip next switch ]
+──────────────────────────────────────
+  Switch automatically            ●━
+  Start with Windows              ●━
   Settings…
-✓ Start with Windows
-─────────────────────────────
-  Quit
+  Quit Twilight
 ```
 
 ## What it does
@@ -67,13 +71,21 @@ set light mode to `19:00` and dark mode to `07:00` if you prefer to have the
 light theme overnight. The two times must differ, since there would otherwise be
 nothing to switch between.
 
-The tray icon shows what is happening:
+Hovering over the tray icon says what is happening, for example
+`Twilight — Light mode. Dark at 7:00 PM, in 3h 12m`. Clicking it opens the
+flyout, which says the same with the day drawn as a bar, and holds the everyday
+switches: automatic switching, start with Windows, settings and quit.
 
-| Status | Meaning |
-| --- | --- |
-| `Twilight — Light mode until 19:00` | Light mode is applied; dark mode starts at 19:00 |
-| `Twilight — Dark mode until 07:00` | Dark mode is applied; light mode starts at 07:00 |
-| `Twilight — automatic switching is off` | Switching is paused from the menu |
+The flyout also offers two overrides that last only until the schedule catches
+up, and are never saved:
+
+- **Light for now** (or **Dark for now**) switches to the other theme until the
+  next scheduled change, when the schedule carries on as normal.
+- **Skip next switch** keeps the current theme through the next change, until the
+  one after it.
+
+While one is running, **Back to schedule** ends it straight away. Turning
+automatic switching off ends it too.
 
 ## Settings
 
@@ -94,20 +106,32 @@ dark_system = dark
 
 You can edit the file directly; Twilight reads it at startup.
 
-The settings window opens on the day itself: a strip showing when light mode runs
-and when dark mode does, a marker where the clock has got to, and each switch time
-as a grip you can drag along it. The arrow keys move the selected grip, up and down
-swap between the two, and holding shift moves a minute at a time instead of a
-quarter of an hour. The strip reads its times the way a clock face does, `7:00 AM`
-and `7:00 PM` rather than `07:00` and `19:00`. The times are repeated as fields
-underneath, which stay in 24-hour `HH:MM` and are the exact way to set them.
+The settings window opens on the day itself, drawn as a 24-hour dial: noon at
+the top, midnight at the bottom, light mode in amber and dark mode in indigo, a
+dot where the clock has got to, and a sun and a moon handle at the two switch
+times. Drag a handle round the dial to move it, five minutes at a time, or a
+minute at a time with Shift held. With the dial focused, the left and right
+arrow keys move the selected handle by a quarter of an hour (a minute with
+Shift), and up and down swap between the two.
 
-**Preview** lends the theme to the desktop so you can see what you are choosing,
-trading the two phases back and forth each time it is pressed; whatever was in
-force goes back when the window closes, so nothing is committed until you save.
-Ticking **Choose app and Windows themes separately** reveals the app and Windows
-theme for each phase, which is the only part of the window most people never need.
-The box is already ticked when the file asks for a split.
+Beside the dial, a card for each switch time shows it in 24-hour `HH:MM` and as a
+clock face reads it, with − and + buttons that move it by a quarter of an hour;
+Shift and the mouse wheel work there too.
+
+**What switches** chooses between switching everything together and choosing
+the app and Windows themes apart. The second shows a small grid, one cell per
+phase for apps and for Windows, each pressed to swap between light and dark. It
+is already chosen when the file asks for a split.
+
+**Preview** lends the other phase's theme to the desktop so you can see what you
+are choosing; pressing it again, or closing the window, puts back whatever was in
+force, so nothing is committed until you save. The window follows the theme it is
+previewing, and the app theme the rest of the time. The window also holds the
+automatic switching and start with Windows switches, and like everything else in
+it they only take effect on **Save**.
+
+Tab walks the controls, Space or Enter presses the focused one, Enter elsewhere
+saves, and Escape cancels.
 
 By default each phase applies the same theme to everything, so applications and
 Windows switch together. They need not: `apps` and `system` are chosen separately
@@ -146,7 +170,7 @@ cargo test
 
 The release profile is tuned for size — link-time optimisation, a single codegen
 unit, `panic = "abort"`, symbols stripped, and a statically linked C runtime — so
-the executable is a self-contained file of roughly 280 KB.
+the executable is a self-contained file of roughly 360 KB.
 
 ### Building the installer
 
@@ -172,8 +196,10 @@ src/
     theme.rs      the light/dark preference and its notification
     registry.rs   a small wrapper over the per-user registry
     autostart.rs  the "start with Windows" entry
-    tray.rs       the notification area icon and its menu
+    tray.rs       the notification area icon
+    flyout.rs     the flyout that opens from the tray icon
     settings.rs   the settings window
+    ui.rs         drawing (GDI+ shapes, ClearType text) shared by both windows
     win32.rs      the clock, single instance, error dialogs
   main.rs         the executable
 installer/

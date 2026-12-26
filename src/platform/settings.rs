@@ -1,281 +1,290 @@
-//! The one and only window the user ever sees: the two daily switch times.
+//! The settings window: the day as a dial, the two switch times, what each phase
+//! applies, and the two everyday switches.
 //!
-//! This is plain Win32 rather than a dialog resource, so the executable stays a
-//! single file with no resource script to maintain.
-//!
-//! The window leads with the day itself: a strip showing when each theme runs,
-//! with the two switch times as grips that can be dragged. The times are repeated
-//! as text fields below, because a field is what makes them exact and reachable
-//! from the keyboard.
-//!
-//! Everything else is optional. Wanting a different theme in applications than in
-//! Windows is the exception rather than the rule, so that choice hides behind a
-//! checkbox; ticking it grows the window by one row per phase.
+//! Every pixel is drawn here rather than by stock controls, so the window can
+//! follow the light/dark theme it is choosing and look the same on every DPI.
+//! Keyboard use is kept whole: Tab walks the controls, Space or Enter presses the
+//! focused one, Enter elsewhere saves, Escape cancels, and the arrow keys move a
+//! switch time round the dial (with Shift, a minute at a time).
 
+use std::cell::Cell;
 use std::ffi::c_void;
-use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT, HGDIOBJ};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, ReleaseCapture, SetCapture, SetFocus, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, IsDialogMessageW, IsWindow,
-    LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK,
-    BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CREATESTRUCTW, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, HWND_TOP,
-    IDCANCEL, IDC_ARROW, IDOK, MB_ICONWARNING, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_SETFOCUS, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, LoadCursorW, PostQuitMessage,
+    RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, MSG,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_POPUP, WS_SYSMENU,
 };
 
-use twilight::config::{self, Config, Theme};
-use twilight::schedule;
+use twilight::config::{Config, Theme};
+use twilight::schedule::{self, SECS_PER_DAY};
 
+use super::autostart;
+use super::icon;
 use super::theme;
-use super::timeline;
-use super::win32;
-use super::win32::to_wide;
+use super::ui::{
+    self, clock, clock_hour, countdown, meridiem, Align, Canvas, Font, Palette, Rect, BOLD, MEDIUM,
+    REGULAR, SEMIBOLD, WM_MOUSELEAVE,
+};
+use super::win32::{self, to_wide};
 
 const CLASS_NAME: &str = "TwilightSettings";
 const WINDOW_TITLE: &str = "Twilight";
 const WINDOW_STYLE: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-const WINDOW_EXTENDED_STYLE: u32 = WS_EX_DLGMODALFRAME;
 
-/// The client width, in pixels at the default dots per inch. The height depends
-/// on whether the optional rows are on show.
-const CLIENT_WIDTH: i32 = 400;
+/// Refreshes the clock on the dial and the countdown in the status line.
+const CLOCK_TIMER: usize = 1;
+const CLOCK_TIMER_MS: u32 = 15_000;
 
-/// The layout, in client coordinates.
-const MARGIN: i32 = 20;
-const LABEL_WIDTH: i32 = 90;
-const INPUT_HEIGHT: i32 = 24;
-/// The dropped-down extent of a theme combo. The closed control is a single row
-/// high, so this only decides how far the list unfolds.
-const COMBO_HEIGHT: i32 = 120;
-const BUTTON_WIDTH: i32 = 88;
-const BUTTON_HEIGHT: i32 = 30;
-/// Where the strip sits, above the switch times it stands for.
-const STRIP_Y: i32 = 18;
-/// Room for the explanatory text, which gains a line when the optional rows are
-/// showing and have to be explained.
-const HINT_HEIGHT: i32 = 20;
-const HINT_HEIGHT_ADVANCED: i32 = 38;
-/// The vertical space one phase's optional "Apps"/"System" row takes up.
-const OPTION_ROW: i32 = 29;
-/// The distance from one row of controls to the next.
-const ROW_GAP: i32 = 30;
-/// Where the checkbox sits, between the strip and the first switch time.
-const ADVANCED_Y: i32 = STRIP_Y + timeline::HEIGHT + 14;
+/// How far the ± buttons and the arrow keys move a switch, with and without Shift.
+const STEP: i64 = 15 * 60;
+const FINE_STEP: i64 = 60;
+/// Dragging round the dial lands on five-minute marks, or minutes with Shift.
+const DRAG_SNAP: i64 = 5 * 60;
 
-/// Saving and cancelling use the standard identifiers, which is what gives the
-/// window Enter and Escape handling through `IsDialogMessage`.
-const ID_LIGHT_LABEL: i32 = 100;
-const ID_LIGHT: i32 = 101;
-const ID_DARK_LABEL: i32 = 102;
-const ID_DARK: i32 = 103;
-const ID_HINT: i32 = 104;
-const ID_LIGHT_APPS_LABEL: i32 = 105;
-const ID_LIGHT_APPS: i32 = 106;
-const ID_LIGHT_SYSTEM_LABEL: i32 = 107;
-const ID_LIGHT_SYSTEM: i32 = 108;
-const ID_DARK_APPS_LABEL: i32 = 109;
-const ID_DARK_APPS: i32 = 110;
-const ID_DARK_SYSTEM_LABEL: i32 = 111;
-const ID_DARK_SYSTEM: i32 = 112;
-const ID_ADVANCED: i32 = 113;
-const ID_PREVIEW: i32 = 114;
-const ID_TIMELINE: i32 = 115;
+// ---------------------------------------------------------------------------
+// Layout, in logical pixels
+// ---------------------------------------------------------------------------
 
-/// The combo box items, in the order `select_theme` and `read_theme` assume.
-const THEMES: [(Theme, &str); 2] = [(Theme::Light, "Light"), (Theme::Dark, "Dark")];
+const WIDTH: f32 = 480.0;
+const MARGIN: f32 = 24.0;
+const INNER: f32 = WIDTH - 2.0 * MARGIN;
 
-/// `BST_CHECKED`: what a checkbox reports through `BM_GETCHECK`. It is declared
-/// in the Controls header, which Twilight does not otherwise use, so it is
-/// spelled out here rather than pulling in another `windows-sys` feature.
-const BST_CHECKED: usize = 1;
+const HEADING: Rect = Rect::new(MARGIN, 18.0, INNER, 30.0);
+const PILL_Y: f32 = 58.0;
+const PILL_H: f32 = 30.0;
 
-/// How the dialog manager asks a window which button Enter should press, and the
-/// marker in the reply that says there is one.
-const DM_GETDEFID: u32 = 0x0400;
-const DC_HASDEFID: isize = 0x534B;
+const DIAL: Rect = Rect::new(MARGIN, 104.0, 200.0, 200.0);
+const DIAL_RADIUS: f32 = 80.0;
+const RING_WIDTH: f32 = 16.0;
+const HANDLE_RADIUS: f32 = 13.0;
 
-/// Every control in the window, kept so the layout can be applied again when the
-/// optional rows appear or disappear.
-struct Fields {
-    timeline: HWND,
-    advanced: HWND,
-    light_label: HWND,
-    light_time: HWND,
-    light_apps_label: HWND,
-    light_apps: HWND,
-    light_system_label: HWND,
-    light_system: HWND,
-    dark_label: HWND,
-    dark_time: HWND,
-    dark_apps_label: HWND,
-    dark_apps: HWND,
-    dark_system_label: HWND,
-    dark_system: HWND,
-    hint: HWND,
-    preview: HWND,
-    save: HWND,
-    cancel: HWND,
+const LIGHT_CARD: Rect = Rect::new(240.0, 104.0, 216.0, 92.0);
+const DARK_CARD: Rect = Rect::new(240.0, 212.0, 216.0, 92.0);
+
+const SECTION_LABEL: Rect = Rect::new(MARGIN, 324.0, INNER, 18.0);
+const SEGMENT: Rect = Rect::new(MARGIN, 348.0, INNER, 40.0);
+const TOGETHER: Rect = Rect::new(MARGIN + 4.0, 352.0, 210.0, 32.0);
+const APART: Rect = Rect::new(MARGIN + 218.0, 352.0, 210.0, 32.0);
+
+/// The app/Windows grid, shown only when the two are chosen apart.
+const GRID_TOP: f32 = 400.0;
+const GRID_HEIGHT: f32 = 102.0;
+const GRID_LABEL_W: f32 = 146.0;
+const CELL_W: f32 = 136.0;
+const CELL_H: f32 = 32.0;
+const APPS_X: f32 = MARGIN + GRID_LABEL_W + 6.0;
+const WINDOWS_X: f32 = APPS_X + CELL_W + 8.0;
+
+const SWITCHES_TOP: f32 = 408.0;
+const SWITCH_ROW: f32 = 52.0;
+const FOOTER_H: f32 = 68.0;
+
+/// Everything that can be pointed at, pressed or given the keyboard focus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Target {
+    Dial,
+    LightEarlier,
+    LightLater,
+    DarkEarlier,
+    DarkLater,
+    Together,
+    Apart,
+    /// The app/Windows grid: light apps, light Windows, dark apps, dark Windows.
+    Cell(usize),
+    Automatic,
+    Startup,
+    Preview,
+    Cancel,
+    Save,
 }
 
-/// Shared with the window procedure while the window exists.
-struct State {
-    /// Carried through untouched, since the window has no control for it.
-    enabled: bool,
-    /// The settings the window was opened with. The schedule they describe says
-    /// which phase a preview should show first.
-    original: Config,
-    /// Whether the optional app and Windows rows are on show.
-    advanced: bool,
-    /// The phase the preview is showing, if one is running.
-    previewing: Option<bool>,
-    /// The themes in force before the first preview, to put back on close.
-    before_preview: Option<(Theme, Theme)>,
-    fields: Fields,
-    result: Option<Config>,
-}
-
-/// Where every control sits, in client coordinates, for one level of detail.
+/// Where the parts that move with the optional grid sit.
 #[derive(Clone, Copy)]
 struct Layout {
-    strip_y: i32,
-    light_label_y: i32,
-    light_input_y: i32,
-    light_option_label_y: i32,
-    light_option_y: i32,
-    dark_label_y: i32,
-    dark_input_y: i32,
-    dark_option_label_y: i32,
-    dark_option_y: i32,
-    hint_y: i32,
-    hint_height: i32,
-    button_y: i32,
-    client_height: i32,
+    switches: Rect,
+    footer_y: f32,
+    height: f32,
 }
 
 impl Layout {
-    fn new(advanced: bool) -> Layout {
-        // The strip comes first, then the checkbox, then the switch times. The
-        // checkbox keeps its place while the optional rows grow the window, so
-        // the times are what move.
-        let mut y = ADVANCED_Y + 20 + 10;
-        let light_label_y = y;
-        let light_input_y = y - 3;
-        y += ROW_GAP;
-
-        let (light_option_label_y, light_option_y) = if advanced { (y, y - 3) } else { (0, 0) };
-        if advanced {
-            y += OPTION_ROW;
-        }
-
-        let dark_label_y = y;
-        let dark_input_y = y - 3;
-        y += ROW_GAP;
-
-        let (dark_option_label_y, dark_option_y) = if advanced { (y, y - 3) } else { (0, 0) };
-        if advanced {
-            y += OPTION_ROW;
-        }
-
-        let hint_y = y + 9;
-        let hint_height = if advanced {
-            HINT_HEIGHT_ADVANCED
-        } else {
-            HINT_HEIGHT
-        };
-        let button_y = hint_y + hint_height + 12;
-
+    fn new(split: bool) -> Layout {
+        let shift = if split { GRID_HEIGHT } else { 0.0 };
+        let switches = Rect::new(MARGIN, SWITCHES_TOP + shift, INNER, 2.0 * SWITCH_ROW + 1.0);
+        let footer_y = switches.bottom() + 24.0;
         Layout {
-            strip_y: STRIP_Y,
-            light_label_y,
-            light_input_y,
-            light_option_label_y,
-            light_option_y,
-            dark_label_y,
-            dark_input_y,
-            dark_option_label_y,
-            dark_option_y,
-            hint_y,
-            hint_height,
-            button_y,
-            client_height: button_y + BUTTON_HEIGHT + MARGIN,
+            switches,
+            footer_y,
+            height: footer_y + FOOTER_H,
         }
     }
+
+    fn switch_row(&self, index: usize) -> Rect {
+        Rect::new(
+            self.switches.x,
+            self.switches.y + index as f32 * (SWITCH_ROW + 1.0),
+            self.switches.w,
+            SWITCH_ROW,
+        )
+    }
+
+    fn save(&self) -> Rect {
+        Rect::new(WIDTH - MARGIN - 84.0, self.footer_y + 14.0, 84.0, 40.0)
+    }
+
+    fn cancel(&self) -> Rect {
+        let save = self.save();
+        Rect::new(save.x - 8.0 - 88.0, save.y, 88.0, 40.0)
+    }
+
+    fn preview(&self, label_width: f32) -> Rect {
+        Rect::new(
+            MARGIN,
+            self.footer_y + 14.0,
+            14.0 + 16.0 + 8.0 + label_width + 16.0,
+            40.0,
+        )
+    }
+}
+
+fn minus_button(card: Rect) -> Rect {
+    Rect::new(
+        card.right() - 14.0 - 30.0 - 4.0 - 30.0,
+        card.y + 35.0,
+        30.0,
+        30.0,
+    )
+}
+
+fn plus_button(card: Rect) -> Rect {
+    Rect::new(card.right() - 14.0 - 30.0, card.y + 35.0, 30.0, 30.0)
+}
+
+fn cell(index: usize) -> Rect {
+    let x = if index % 2 == 0 { APPS_X } else { WINDOWS_X };
+    let y = GRID_TOP + 22.0 + (index / 2) as f32 * (CELL_H + 6.0);
+    Rect::new(x, y, CELL_W, CELL_H)
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+struct State {
+    /// The settings as they are being edited.
+    config: Config,
+    /// Whether apps and Windows are chosen apart.
+    split: bool,
+    autostart: bool,
+    autostart_before: bool,
+    /// The phase the preview is showing, if one is running.
+    previewing: Option<bool>,
+    /// The themes in force before the preview, to put back afterwards.
+    before_preview: Option<(Theme, Theme)>,
+    /// Whether the window itself is drawn dark, which follows the app theme.
+    dark: bool,
+    hover: Option<Target>,
+    pressed: Option<Target>,
+    focus: Target,
+    /// Whether the focus has been moved from the keyboard, which is when the
+    /// focus ring is worth showing.
+    keyboard: bool,
+    /// The switch the dial's arrow keys move: the light one when true.
+    selected_light: bool,
+    /// The switch being dragged round the dial, if any.
+    dragging: Option<bool>,
+    result: Option<Config>,
 }
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// The settings window while it is open.
+    static OPEN: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Brings the settings window to the front, if it is open.
+pub fn bring_to_front() -> bool {
+    let window = OPEN.with(Cell::get);
+    if window.is_null() {
+        return false;
+    }
+    unsafe { SetForegroundWindow(window) };
+    true
+}
+
 /// Shows the settings window and blocks until it closes, returning the new
-/// settings if the user saved them.
+/// settings if the user saved them. The "start with Windows" entry is updated
+/// directly, since it is not part of the settings file.
 pub fn edit(parent: HWND, current: Config) -> Option<Config> {
     register_class();
 
-    let advanced = uses_split(&current);
+    let autostart = autostart::is_enabled();
     let state = Box::into_raw(Box::new(State {
-        enabled: current.enabled,
-        original: current,
-        advanced,
+        config: current,
+        split: uses_split(&current),
+        autostart,
+        autostart_before: autostart,
         previewing: None,
         before_preview: None,
-        fields: unsafe { std::mem::zeroed() },
+        dark: window_is_dark(),
+        hover: None,
+        pressed: None,
+        focus: Target::Dial,
+        keyboard: false,
+        selected_light: true,
+        dragging: None,
         result: None,
     }));
 
-    let (width, height) = outer_size(Layout::new(advanced).client_height);
-    let (x, y) = centred(width, height);
     let class = to_wide(CLASS_NAME);
     let title = to_wide(WINDOW_TITLE);
     let window = unsafe {
         CreateWindowExW(
-            WINDOW_EXTENDED_STYLE,
+            0,
             class.as_ptr(),
             title.as_ptr(),
             WINDOW_STYLE,
-            x,
-            y,
-            width,
-            height,
+            0,
+            0,
+            480,
+            600,
             parent,
             std::ptr::null_mut(),
             GetModuleHandleW(std::ptr::null()),
             state as *const c_void,
         )
     };
-
     if window.is_null() {
         unsafe { drop(Box::from_raw(state)) };
         return None;
     }
 
-    let fields = unsafe { &(*state).fields };
-    set_text(
-        fields.light_time,
-        &config::format_time_of_day(current.light_at),
-    );
-    set_text(
-        fields.dark_time,
-        &config::format_time_of_day(current.dark_at),
-    );
-    select_theme(fields.light_apps, current.light_apps);
-    select_theme(fields.light_system, current.light_system);
-    select_theme(fields.dark_apps, current.dark_apps);
-    select_theme(fields.dark_system, current.dark_system);
-    timeline::set_times(fields.timeline, current.light_at, current.dark_at);
+    OPEN.with(|open| open.set(window));
 
+    // The size depends on the DPI of the monitor the window landed on, which is
+    // only known once it exists.
+    fit_window(window, true);
     unsafe {
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
-        SetFocus(fields.light_time);
-        // Modal in the classic sense: the rest of the application waits.
+        SetFocus(window);
         EnableWindow(parent, 0);
     }
 
@@ -292,16 +301,13 @@ pub fn edit(parent: HWND, current: Config) -> Option<Config> {
         if result == -1 {
             break;
         }
-        if unsafe { IsDialogMessageW(window, &message) } == 0 {
-            unsafe {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
         }
     }
 
-    // A preview only lends the theme while the window is open, so what was in
-    // force before it goes back now, whether the user saved or not.
+    // A preview only lends the theme while the window is open.
     if let Some((apps, system)) = unsafe { (*state).before_preview } {
         let _ = theme::apply(apps, system);
     }
@@ -311,26 +317,35 @@ pub fn edit(parent: HWND, current: Config) -> Option<Config> {
         SetForegroundWindow(parent);
     }
     if quitting {
-        // That quit message was consumed above; put it back for the main loop.
         unsafe { PostQuitMessage(0) };
     }
 
-    let result = unsafe { (*state).result };
-    unsafe { drop(Box::from_raw(state)) };
-    result
+    OPEN.with(|open| open.set(std::ptr::null_mut()));
+    let state = unsafe { Box::from_raw(state) };
+    // Like everything else in the window, the startup entry only changes on Save.
+    if state.result.is_some() && state.autostart != state.autostart_before {
+        if let Err(error) = autostart::set(state.autostart) {
+            win32::warn(&format!(
+                "Twilight could not update the startup entry.\n\n{error}"
+            ));
+        }
+    }
+    state.result
 }
 
-/// Whether the settings ask for a different theme in apps than in Windows, which
-/// is the only reason the optional rows are worth showing.
+/// Whether the settings ask for a different theme in apps than in Windows.
 fn uses_split(config: &Config) -> bool {
     config.light_apps != config.light_system || config.dark_apps != config.dark_system
+}
+
+fn window_is_dark() -> bool {
+    matches!(theme::current(), Some((Theme::Dark, _)))
 }
 
 fn register_class() {
     if REGISTERED.load(Ordering::Relaxed) {
         return;
     }
-    timeline::register();
     let class = to_wide(CLASS_NAME);
     let window_class = WNDCLASSW {
         style: 0,
@@ -338,19 +353,99 @@ fn register_class() {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: unsafe { GetModuleHandleW(std::ptr::null()) },
-        hIcon: std::ptr::null_mut(),
+        hIcon: icon::load(),
         hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
-        // `COLOR_WINDOW + 1` is how a window asks to be filled with the system
-        // window colour.
-        hbrBackground: 6 as *mut c_void,
+        hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
         lpszClassName: class.as_ptr(),
     };
-
     if unsafe { RegisterClassW(&window_class) } != 0 {
         REGISTERED.store(true, Ordering::Relaxed);
     }
 }
+
+fn state_of(window: HWND) -> Option<&'static mut State> {
+    let state = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut State;
+    unsafe { state.as_mut() }
+}
+
+fn invalidate(window: HWND) {
+    unsafe { InvalidateRect(window, std::ptr::null(), 0) };
+}
+
+/// Sizes the window for its content at its current DPI, and on the first call
+/// centres it on its monitor.
+fn fit_window(window: HWND, centre: bool) {
+    let Some(state) = state_of(window) else {
+        return;
+    };
+    let dpi = unsafe { GetDpiForWindow(window) }.max(96);
+    let scale = dpi as f32 / 96.0;
+    let mut area = RECT {
+        left: 0,
+        top: 0,
+        right: (WIDTH * scale).round() as i32,
+        bottom: (Layout::new(state.split).height * scale).round() as i32,
+    };
+    unsafe { AdjustWindowRectExForDpi(&mut area, WINDOW_STYLE, 0, 0, dpi) };
+    let (width, height) = (area.right - area.left, area.bottom - area.top);
+
+    if centre {
+        let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        unsafe {
+            GetMonitorInfoW(
+                MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                &mut info,
+            )
+        };
+        let work = info.rcWork;
+        let x = work.left + (work.right - work.left - width) / 2;
+        let y = work.top + ((work.bottom - work.top - height) / 3).max(0);
+        unsafe {
+            SetWindowPos(
+                window,
+                std::ptr::null_mut(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER,
+            )
+        };
+    } else {
+        // Growing keeps the top where it is, but not off the bottom of the screen.
+        let mut frame: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetWindowRect(window, &mut frame) };
+        let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        unsafe {
+            GetMonitorInfoW(
+                MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                &mut info,
+            )
+        };
+        let top = frame
+            .top
+            .min(info.rcWork.bottom - height)
+            .max(info.rcWork.top);
+        unsafe {
+            SetWindowPos(
+                window,
+                std::ptr::null_mut(),
+                frame.left,
+                top,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
 
 unsafe extern "system" fn window_proc(
     window: HWND,
@@ -360,426 +455,445 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         WM_CREATE => {
-            create_controls(window, lparam);
-            0
-        }
-        WM_COMMAND => {
-            let id = (wparam & 0xffff) as i32;
-            let notification = (wparam >> 16) as u32;
-            match id {
-                IDOK => save(window),
-                IDCANCEL => {
-                    DestroyWindow(window);
-                }
-                ID_PREVIEW => preview(window),
-                ID_ADVANCED => set_advanced(window),
-                // Dragging a grip on the strip.
-                ID_TIMELINE if notification == timeline::CHANGED => sync_from_timeline(window),
-                // Typing a time into one of the fields.
-                ID_LIGHT | ID_DARK if notification == EN_CHANGE => push_to_timeline(window),
-                // While a preview is up, choosing another theme shows it at once.
-                ID_LIGHT_APPS | ID_LIGHT_SYSTEM | ID_DARK_APPS | ID_DARK_SYSTEM
-                    if notification == CBN_SELCHANGE =>
-                {
-                    show_preview(window)
-                }
-                _ => {}
+            let create = lparam as *const CREATESTRUCTW;
+            if !create.is_null() {
+                SetWindowLongPtrW(window, GWLP_USERDATA, (*create).lpCreateParams as isize);
             }
-            0
-        }
-        // A plain window has no default button, so `IsDialogMessage` would never
-        // turn Enter into anything. Answering this message, which is how the
-        // dialog manager asks, gives Enter the effect of pressing Save.
-        DM_GETDEFID => (DC_HASDEFID << 16) | IDOK as isize,
-        // Behave like a dialog when the window is activated again.
-        WM_SETFOCUS => {
             if let Some(state) = state_of(window) {
-                unsafe { SetFocus((*state).fields.light_time) };
+                ui::style_caption(window, &ui::palette(state.dark));
             }
+            SetTimer(window, CLOCK_TIMER, CLOCK_TIMER_MS, None);
+            0
+        }
+        WM_PAINT => {
+            if let Some(state) = state_of(window) {
+                let palette = ui::palette(state.dark);
+                ui::paint(window, palette.bg, |canvas| draw(canvas, state, &palette));
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_TIMER => {
+            invalidate(window);
+            0
+        }
+        // A preview, the schedule or the user changed the theme: follow it.
+        WM_SETTINGCHANGE => {
+            if let Some(state) = state_of(window) {
+                follow_theme(window, state);
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            let suggested = &*(lparam as *const RECT);
+            SetWindowPos(
+                window,
+                std::ptr::null_mut(),
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            invalidate(window);
+            0
+        }
+        WM_MOUSEMOVE => {
+            on_mouse_move(window, lparam);
+            0
+        }
+        WM_MOUSELEAVE => {
+            if let Some(state) = state_of(window) {
+                if state.hover.take().is_some() {
+                    invalidate(window);
+                }
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            on_press(window, lparam);
+            0
+        }
+        WM_LBUTTONUP => {
+            on_release(window, lparam);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            on_wheel(window, wparam, lparam);
+            0
+        }
+        WM_SETCURSOR => {
+            if (lparam & 0xffff) as u32 == HTCLIENT {
+                let hand = state_of(window).and_then(|state| state.hover).is_some();
+                let cursor = if hand { IDC_HAND } else { IDC_ARROW };
+                SetCursor(LoadCursorW(std::ptr::null_mut(), cursor));
+                return 1;
+            }
+            DefWindowProcW(window, message, wparam, lparam)
+        }
+        WM_KEYDOWN => {
+            on_key(window, wparam as u32);
             0
         }
         WM_CLOSE => {
             DestroyWindow(window);
             0
         }
+        WM_DESTROY => {
+            KillTimer(window, CLOCK_TIMER);
+            0
+        }
         _ => DefWindowProcW(window, message, wparam, lparam),
     }
 }
 
-fn create_controls(window: HWND, lparam: LPARAM) {
-    let state = unsafe {
-        let create = lparam as *const CREATESTRUCTW;
-        if create.is_null() {
-            return;
-        }
-        let state = (*create).lpCreateParams as *mut State;
-        if state.is_null() {
-            return;
-        }
-        SetWindowLongPtrW(window, GWLP_USERDATA, state as isize);
-        state
-    };
+/// Everything that can be pressed, in tab order, with where it is.
+fn targets(window: HWND, state: &State) -> Vec<(Target, Rect)> {
+    let layout = Layout::new(state.split);
+    let scale = ui::scale_of(window);
+    let preview_width = ui::measure(&preview_label(state), Font::text(14.0, MEDIUM), scale);
 
-    // Every control is created at nothing and placed by `place_controls`, so
-    // there is one description of the layout rather than two that can drift.
-    let fields = unsafe { &mut (*state).fields };
-    fields.timeline = timeline::create(window, ID_TIMELINE);
-    if !fields.timeline.is_null() {
-        let font: HGDIOBJ = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
-        unsafe { SendMessageW(fields.timeline, WM_SETFONT, font as usize, 1) };
-    }
-    fields.advanced = control(
-        window,
-        "BUTTON",
-        "Choose app and Windows themes separately",
-        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        0,
-        ID_ADVANCED,
-    );
-    fields.light_label = control(window, "STATIC", "Light mode at", 0, 0, ID_LIGHT_LABEL);
-    fields.light_time = control(
-        window,
-        "EDIT",
-        "",
-        WS_TABSTOP | ES_AUTOHSCROLL as u32,
-        WS_EX_CLIENTEDGE,
-        ID_LIGHT,
-    );
-    fields.light_apps_label = control(window, "STATIC", "Apps", 0, 0, ID_LIGHT_APPS_LABEL);
-    fields.light_apps = theme_combo(window, ID_LIGHT_APPS);
-    fields.light_system_label = control(window, "STATIC", "System", 0, 0, ID_LIGHT_SYSTEM_LABEL);
-    fields.light_system = theme_combo(window, ID_LIGHT_SYSTEM);
-    fields.dark_label = control(window, "STATIC", "Dark mode at", 0, 0, ID_DARK_LABEL);
-    fields.dark_time = control(
-        window,
-        "EDIT",
-        "",
-        WS_TABSTOP | ES_AUTOHSCROLL as u32,
-        WS_EX_CLIENTEDGE,
-        ID_DARK,
-    );
-    fields.dark_apps_label = control(window, "STATIC", "Apps", 0, 0, ID_DARK_APPS_LABEL);
-    fields.dark_apps = theme_combo(window, ID_DARK_APPS);
-    fields.dark_system_label = control(window, "STATIC", "System", 0, 0, ID_DARK_SYSTEM_LABEL);
-    fields.dark_system = theme_combo(window, ID_DARK_SYSTEM);
-    fields.hint = control(window, "STATIC", "", 0, 0, ID_HINT);
-    fields.preview = control(window, "BUTTON", "Preview", WS_TABSTOP, 0, ID_PREVIEW);
-    fields.save = control(
-        window,
-        "BUTTON",
-        "Save",
-        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        0,
-        IDOK,
-    );
-    fields.cancel = control(window, "BUTTON", "Cancel", WS_TABSTOP, 0, IDCANCEL);
-
-    if unsafe { (*state).advanced } {
-        check(fields.advanced, true);
-    }
-    place_controls(window);
-    set_tab_order(fields);
-}
-
-/// Puts the controls in the order the tab key should walk them.
-///
-/// `IsDialogMessage` follows the z-order, and a control created later sits above
-/// one created earlier, so the order has to be stated rather than left to fall
-/// out of the order things happen to be created in.
-fn set_tab_order(fields: &Fields) {
-    let order = [
-        fields.timeline,
-        fields.advanced,
-        fields.light_time,
-        fields.light_apps,
-        fields.light_system,
-        fields.dark_time,
-        fields.dark_apps,
-        fields.dark_system,
-        fields.preview,
-        fields.save,
-        fields.cancel,
+    let mut list = vec![
+        (Target::Dial, DIAL),
+        (Target::LightEarlier, minus_button(LIGHT_CARD)),
+        (Target::LightLater, plus_button(LIGHT_CARD)),
+        (Target::DarkEarlier, minus_button(DARK_CARD)),
+        (Target::DarkLater, plus_button(DARK_CARD)),
+        (Target::Together, TOGETHER),
+        (Target::Apart, APART),
     ];
-
-    // Each control is placed directly below the one before it, which puts the
-    // first at the top of the z-order and so first in the tab order.
-    let mut above = HWND_TOP;
-    for control in order {
-        if control.is_null() {
-            continue;
+    if state.split {
+        for index in 0..4 {
+            list.push((Target::Cell(index), cell(index)));
         }
-        unsafe {
-            SetWindowPos(
-                control,
-                above,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
+    }
+    list.extend([
+        (Target::Automatic, layout.switch_row(0)),
+        (Target::Startup, layout.switch_row(1)),
+        (Target::Preview, layout.preview(preview_width)),
+        (Target::Cancel, layout.cancel()),
+        (Target::Save, layout.save()),
+    ]);
+    list
+}
+
+fn hit(window: HWND, state: &State, x: f32, y: f32) -> Option<Target> {
+    targets(window, state)
+        .into_iter()
+        .find(|(target, rect)| {
+            if *target == Target::Dial {
+                on_ring(x, y)
+            } else {
+                rect.contains(x, y)
+            }
+        })
+        .map(|(target, _)| target)
+}
+
+fn dial_centre() -> (f32, f32) {
+    DIAL.centre()
+}
+
+/// Whether a point is close enough to the ring to mean the dial.
+fn on_ring(x: f32, y: f32) -> bool {
+    let (cx, cy) = dial_centre();
+    let distance = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+    (DIAL_RADIUS - 24.0..=DIAL_RADIUS + 18.0).contains(&distance)
+}
+
+fn on_mouse_move(window: HWND, lparam: LPARAM) {
+    let Some(state) = state_of(window) else {
+        return;
+    };
+    let (x, y) = ui::pointer(lparam, ui::scale_of(window));
+    if let Some(light) = state.dragging {
+        drag_to(window, state, light, x, y);
+        return;
+    }
+    let hover = hit(window, state, x, y);
+    if hover != state.hover {
+        state.hover = hover;
+        ui::track_leave(window);
+        invalidate(window);
+    }
+}
+
+fn on_press(window: HWND, lparam: LPARAM) {
+    let Some(state) = state_of(window) else {
+        return;
+    };
+    let (x, y) = ui::pointer(lparam, ui::scale_of(window));
+    let target = hit(window, state, x, y);
+    state.pressed = target;
+    state.keyboard = false;
+    if let Some(target) = target {
+        state.focus = target;
+    }
+    unsafe { SetCapture(window) };
+
+    if target == Some(Target::Dial) {
+        // Taking hold near a handle keeps it under the pointer; pressing further
+        // round the ring brings the nearer switch to where the pointer went.
+        let (lx, ly) = handle_position(state.config.light_at);
+        let (dx, dy) = handle_position(state.config.dark_at);
+        let light_distance = (x - lx).hypot(y - ly);
+        let dark_distance = (x - dx).hypot(y - dy);
+        let light = if light_distance.min(dark_distance) <= HANDLE_RADIUS + 6.0 {
+            light_distance <= dark_distance
+        } else {
+            let at = time_at(x, y, 60);
+            circular_distance(at, state.config.light_at)
+                <= circular_distance(at, state.config.dark_at)
         };
-        above = control;
+        state.selected_light = light;
+        state.dragging = Some(light);
+        drag_to(window, state, light, x, y);
     }
+    invalidate(window);
 }
 
-/// Puts every control where the current level of detail wants it, and shows or
-/// hides the rows the checkbox governs.
-fn place_controls(window: HWND) {
+fn on_release(window: HWND, lparam: LPARAM) {
+    unsafe { ReleaseCapture() };
     let Some(state) = state_of(window) else {
         return;
     };
-    let advanced = unsafe { (*state).advanced };
-    let layout = Layout::new(advanced);
-    let fields = unsafe { &(*state).fields };
-
-    let input_x = MARGIN + LABEL_WIDTH + 8;
-    let input_width = CLIENT_WIDTH - MARGIN - input_x;
-    let option_x = MARGIN + 16;
-    let option_label_width = 44;
-    let option_combo_x = option_x + option_label_width + 8;
-    let option_combo_width = 96;
-    let system_x = 198;
-    let system_label_width = 56;
-    let system_combo_x = system_x + system_label_width + 8;
-    let system_combo_width = CLIENT_WIDTH - MARGIN - system_combo_x;
-    let full_width = CLIENT_WIDTH - 2 * MARGIN;
-    let save_x = CLIENT_WIDTH - 2 * MARGIN - 2 * BUTTON_WIDTH - 8;
-    let cancel_x = CLIENT_WIDTH - MARGIN - BUTTON_WIDTH;
-
-    place(
-        fields.timeline,
-        MARGIN,
-        layout.strip_y,
-        full_width,
-        timeline::HEIGHT,
-    );
-    place(fields.advanced, MARGIN, ADVANCED_Y, full_width, 20);
-    place(
-        fields.light_label,
-        MARGIN,
-        layout.light_label_y,
-        LABEL_WIDTH,
-        20,
-    );
-    place(
-        fields.light_time,
-        input_x,
-        layout.light_input_y,
-        input_width,
-        INPUT_HEIGHT,
-    );
-    place(
-        fields.light_apps_label,
-        option_x,
-        layout.light_option_label_y,
-        option_label_width,
-        20,
-    );
-    place(
-        fields.light_apps,
-        option_combo_x,
-        layout.light_option_y,
-        option_combo_width,
-        COMBO_HEIGHT,
-    );
-    place(
-        fields.light_system_label,
-        system_x,
-        layout.light_option_label_y,
-        system_label_width,
-        20,
-    );
-    place(
-        fields.light_system,
-        system_combo_x,
-        layout.light_option_y,
-        system_combo_width,
-        COMBO_HEIGHT,
-    );
-    place(
-        fields.dark_label,
-        MARGIN,
-        layout.dark_label_y,
-        LABEL_WIDTH,
-        20,
-    );
-    place(
-        fields.dark_time,
-        input_x,
-        layout.dark_input_y,
-        input_width,
-        INPUT_HEIGHT,
-    );
-    place(
-        fields.dark_apps_label,
-        option_x,
-        layout.dark_option_label_y,
-        option_label_width,
-        20,
-    );
-    place(
-        fields.dark_apps,
-        option_combo_x,
-        layout.dark_option_y,
-        option_combo_width,
-        COMBO_HEIGHT,
-    );
-    place(
-        fields.dark_system_label,
-        system_x,
-        layout.dark_option_label_y,
-        system_label_width,
-        20,
-    );
-    place(
-        fields.dark_system,
-        system_combo_x,
-        layout.dark_option_y,
-        system_combo_width,
-        COMBO_HEIGHT,
-    );
-    place(
-        fields.hint,
-        MARGIN,
-        layout.hint_y,
-        full_width,
-        layout.hint_height,
-    );
-    place(
-        fields.preview,
-        MARGIN,
-        layout.button_y,
-        BUTTON_WIDTH,
-        BUTTON_HEIGHT,
-    );
-    place(
-        fields.save,
-        save_x,
-        layout.button_y,
-        BUTTON_WIDTH,
-        BUTTON_HEIGHT,
-    );
-    place(
-        fields.cancel,
-        cancel_x,
-        layout.button_y,
-        BUTTON_WIDTH,
-        BUTTON_HEIGHT,
-    );
-
-    for optional in [
-        fields.light_apps_label,
-        fields.light_apps,
-        fields.light_system_label,
-        fields.light_system,
-        fields.dark_apps_label,
-        fields.dark_apps,
-        fields.dark_system_label,
-        fields.dark_system,
-    ] {
-        unsafe { ShowWindow(optional, if advanced { SW_SHOW } else { SW_HIDE }) };
-    }
-
-    update_hint(window);
-}
-
-/// Grows or shrinks the window to fit the current level of detail.
-fn resize_window(window: HWND) {
-    let Some(state) = state_of(window) else {
-        return;
-    };
-    let advanced = unsafe { (*state).advanced };
-    let (width, height) = outer_size(Layout::new(advanced).client_height);
-    unsafe {
-        SetWindowPos(
-            window,
-            std::ptr::null_mut(),
-            0,
-            0,
-            width,
-            height,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    };
-}
-
-fn place(control: HWND, x: i32, y: i32, width: i32, height: i32) {
-    if control.is_null() {
+    let (x, y) = ui::pointer(lparam, ui::scale_of(window));
+    let pressed = state.pressed.take();
+    if state.dragging.take().is_some() {
+        invalidate(window);
         return;
     }
-    unsafe {
-        SetWindowPos(
-            control,
-            std::ptr::null_mut(),
-            x,
-            y,
-            width,
-            height,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    };
-}
-
-/// Shows or hides the rows that only matter when the two themes differ.
-fn set_advanced(window: HWND) {
-    let Some(state) = state_of(window) else {
-        return;
-    };
-    let checkbox = unsafe { (*state).fields.advanced };
-    let checked = unsafe { SendMessageW(checkbox, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
-    unsafe { (*state).advanced = checked };
-
-    place_controls(window);
-    resize_window(window);
-}
-
-/// Lends the theme to the desktop so the times can be judged before saving.
-///
-/// Repeated presses alternate between the two phases, starting with whichever
-/// one the schedule is not showing at the moment.
-fn preview(window: HWND) {
-    let Some(state) = state_of(window) else {
-        return;
-    };
-
-    // What is in force now is what closing the window puts back, so it is only
-    // worth taking once.
-    if unsafe { (*state).before_preview }.is_none() {
-        unsafe { (*state).before_preview = theme::current() };
+    if let Some(target) = pressed {
+        if hit(window, state, x, y) == Some(target) {
+            activate(window, target);
+        }
     }
-
-    let showing = match unsafe { (*state).previewing } {
-        Some(light) => !light,
-        None => !scheduled_light(unsafe { &(*state).original }),
-    };
-    unsafe { (*state).previewing = Some(showing) };
-    show_preview(window);
+    invalidate(window);
 }
 
-/// Applies the phase the preview is showing, if one is running.
-fn show_preview(window: HWND) {
+fn on_wheel(window: HWND, wparam: WPARAM, lparam: LPARAM) {
     let Some(state) = state_of(window) else {
         return;
     };
-    let Some(light) = (unsafe { (*state).previewing }) else {
-        return;
+    let mut point = POINT {
+        x: (lparam & 0xffff) as i16 as i32,
+        y: ((lparam >> 16) & 0xffff) as i16 as i32,
     };
+    unsafe { ScreenToClient(window, &mut point) };
+    let scale = ui::scale_of(window);
+    let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
 
-    let fields = unsafe { &(*state).fields };
-    let (apps, system) = if light {
-        (
-            read_theme(fields.light_apps),
-            read_theme(fields.light_system),
-        )
+    let delta = ((wparam >> 16) & 0xffff) as i16;
+    let step = if ui::shift_down() { FINE_STEP } else { STEP };
+    let step = if delta > 0 { step } else { -step };
+
+    let light = if LIGHT_CARD.contains(x, y) {
+        true
+    } else if DARK_CARD.contains(x, y) {
+        false
+    } else if on_ring(x, y) {
+        state.selected_light
     } else {
-        (read_theme(fields.dark_apps), read_theme(fields.dark_system))
+        return;
     };
-    let _ = theme::apply(apps, system);
-    update_hint(window);
+    nudge(window, state, light, step);
 }
 
-/// Which phase the schedule calls for at this moment.
+fn on_key(window: HWND, key: u32) {
+    let Some(state) = state_of(window) else {
+        return;
+    };
+    let shift = ui::shift_down();
+    match key {
+        k if k == VK_TAB as u32 => {
+            let order: Vec<Target> = targets(window, state).into_iter().map(|(t, _)| t).collect();
+            let index = order.iter().position(|t| *t == state.focus).unwrap_or(0);
+            let next = if shift {
+                (index + order.len() - 1) % order.len()
+            } else {
+                (index + 1) % order.len()
+            };
+            state.focus = order[next];
+            state.keyboard = true;
+            invalidate(window);
+        }
+        k if k == VK_ESCAPE as u32 => unsafe {
+            DestroyWindow(window);
+        },
+        k if k == VK_SPACE as u32 => {
+            if state.focus != Target::Dial {
+                activate(window, state.focus);
+            }
+        }
+        k if k == VK_RETURN as u32 => {
+            let target = match state.focus {
+                Target::Dial | Target::Automatic | Target::Startup => Target::Save,
+                other => other,
+            };
+            activate(window, target);
+        }
+        k if k == VK_LEFT as u32 || k == VK_RIGHT as u32 => {
+            state.keyboard = true;
+            match state.focus {
+                Target::Dial => {
+                    let step = if shift { FINE_STEP } else { STEP };
+                    let step = if k == VK_LEFT as u32 { -step } else { step };
+                    let light = state.selected_light;
+                    nudge(window, state, light, step);
+                }
+                Target::Together | Target::Apart => {
+                    let target = if k == VK_LEFT as u32 {
+                        Target::Together
+                    } else {
+                        Target::Apart
+                    };
+                    state.focus = target;
+                    activate(window, target);
+                }
+                _ => {}
+            }
+        }
+        k if k == VK_UP as u32 || k == VK_DOWN as u32 => {
+            if state.focus == Target::Dial {
+                state.selected_light = !state.selected_light;
+                state.keyboard = true;
+                invalidate(window);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Redraws the window in the app theme now in force, if that has changed.
+fn follow_theme(window: HWND, state: &mut State) {
+    let dark = window_is_dark();
+    if dark != state.dark {
+        state.dark = dark;
+        ui::style_caption(window, &ui::palette(dark));
+        invalidate(window);
+    }
+}
+
+fn activate(window: HWND, target: Target) {
+    let Some(state) = state_of(window) else {
+        return;
+    };
+    let step = if ui::shift_down() { FINE_STEP } else { STEP };
+    match target {
+        Target::Dial => {}
+        Target::LightEarlier => nudge(window, state, true, -step),
+        Target::LightLater => nudge(window, state, true, step),
+        Target::DarkEarlier => nudge(window, state, false, -step),
+        Target::DarkLater => nudge(window, state, false, step),
+        Target::Together | Target::Apart => {
+            let split = target == Target::Apart;
+            if split != state.split {
+                state.split = split;
+                fit_window(window, false);
+                show_preview(state);
+            }
+        }
+        Target::Cell(index) => {
+            let slot = match index {
+                0 => &mut state.config.light_apps,
+                1 => &mut state.config.light_system,
+                2 => &mut state.config.dark_apps,
+                _ => &mut state.config.dark_system,
+            };
+            *slot = match *slot {
+                Theme::Light => Theme::Dark,
+                Theme::Dark => Theme::Light,
+            };
+            show_preview(state);
+        }
+        Target::Automatic => state.config.enabled = !state.config.enabled,
+        Target::Startup => state.autostart = !state.autostart,
+        Target::Preview => toggle_preview(state),
+        Target::Cancel => unsafe {
+            DestroyWindow(window);
+            return;
+        },
+        Target::Save => {
+            save(state);
+            unsafe { DestroyWindow(window) };
+            return;
+        }
+    }
+    // A preview has just changed the theme: show it at once, rather than when
+    // the rest of the desktop has been told.
+    follow_theme(window, state);
+    invalidate(window);
+}
+
+// ---------------------------------------------------------------------------
+// Editing
+// ---------------------------------------------------------------------------
+
+/// Moves one switch by `step` seconds round the clock.
+fn nudge(window: HWND, state: &mut State, light: bool, step: i64) {
+    let current = if light {
+        state.config.light_at
+    } else {
+        state.config.dark_at
+    };
+    set_time(state, light, current + step, step.signum());
+    state.selected_light = light;
+    invalidate(window);
+}
+
+fn drag_to(window: HWND, state: &mut State, light: bool, x: f32, y: f32) {
+    let snap = if ui::shift_down() { 60 } else { DRAG_SNAP };
+    let wanted = time_at(x, y, snap);
+    let current = if light {
+        state.config.light_at
+    } else {
+        state.config.dark_at
+    };
+    if wanted != current {
+        set_time(state, light, wanted, 1);
+        invalidate(window);
+    }
+}
+
+/// Sets a switch time, nudged a minute further along when it would land on the
+/// other one, since the two must differ.
+fn set_time(state: &mut State, light: bool, wanted: i64, direction: i64) {
+    let other = if light {
+        state.config.dark_at
+    } else {
+        state.config.light_at
+    };
+    let settled = separate(wanted.rem_euclid(SECS_PER_DAY), other, direction);
+    if light {
+        state.config.light_at = settled;
+    } else {
+        state.config.dark_at = settled;
+    }
+}
+
+fn separate(wanted: i64, other: i64, direction: i64) -> i64 {
+    if wanted != other {
+        return wanted;
+    }
+    let direction = if direction < 0 { -1 } else { 1 };
+    (wanted + direction * 60).rem_euclid(SECS_PER_DAY)
+}
+
+/// The themes a phase applies, as the window currently describes them.
+fn phase_themes(state: &State, light: bool) -> (Theme, Theme) {
+    let config = &state.config;
+    let (apps, system) = if light {
+        (config.light_apps, config.light_system)
+    } else {
+        (config.dark_apps, config.dark_system)
+    };
+    if state.split {
+        (apps, system)
+    } else {
+        (apps, apps)
+    }
+}
+
 fn scheduled_light(config: &Config) -> bool {
     schedule::plan(
         win32::local_seconds_of_day(),
@@ -789,239 +903,589 @@ fn scheduled_light(config: &Config) -> bool {
     .light
 }
 
-/// Copies the strip's times into the text fields after a grip has been moved.
-///
-/// Both sides report every change, so each only writes when the value it holds is
-/// genuinely different. That is what keeps the pair from passing the same time
-/// back and forth for ever.
-fn sync_from_timeline(window: HWND) {
-    let Some(state) = state_of(window) else {
-        return;
-    };
-    let fields = unsafe { &(*state).fields };
-    let Some((light_at, dark_at)) = timeline::times(fields.timeline) else {
-        return;
-    };
-
-    let light = config::format_time_of_day(light_at);
-    let dark = config::format_time_of_day(dark_at);
-    if read_text(fields.light_time) != light {
-        set_text(fields.light_time, &light);
-    }
-    if read_text(fields.dark_time) != dark {
-        set_text(fields.dark_time, &dark);
-    }
-
-    if unsafe { (*state).previewing }.is_some() {
-        show_preview(window);
+fn preview_label(state: &State) -> String {
+    match state.previewing {
+        Some(_) => "End preview".into(),
+        None if scheduled_light(&state.config) => "Preview dark".into(),
+        None => "Preview light".into(),
     }
 }
 
-/// Carries a typed time over to the strip.
-///
-/// Both fields have to name a real time before either is taken, so a half typed
-/// time leaves the strip where it is rather than making it jump.
-fn push_to_timeline(window: HWND) {
-    let Some(state) = state_of(window) else {
+/// Lends the other phase's theme to the desktop, or gives it back.
+fn toggle_preview(state: &mut State) {
+    if state.previewing.take().is_some() {
+        if let Some((apps, system)) = state.before_preview.take() {
+            let _ = theme::apply(apps, system);
+        }
         return;
-    };
-    let fields = unsafe { &(*state).fields };
-    let light = config::parse_time_of_day(&read_text(fields.light_time));
-    let dark = config::parse_time_of_day(&read_text(fields.dark_time));
+    }
+    if state.before_preview.is_none() {
+        state.before_preview = theme::current();
+    }
+    state.previewing = Some(!scheduled_light(&state.config));
+    show_preview(state);
+}
 
-    if let (Some(light_at), Some(dark_at)) = (light, dark) {
-        if light_at != dark_at {
-            timeline::set_times(fields.timeline, light_at, dark_at);
+fn show_preview(state: &State) {
+    if let Some(light) = state.previewing {
+        let (apps, system) = phase_themes(state, light);
+        let _ = theme::apply(apps, system);
+    }
+}
+
+fn save(state: &mut State) {
+    let mut config = state.config;
+    if !state.split {
+        config.light_system = config.light_apps;
+        config.dark_system = config.dark_apps;
+    }
+    state.result = Some(config);
+}
+
+// ---------------------------------------------------------------------------
+// The dial's geometry
+// ---------------------------------------------------------------------------
+
+/// Where on the dial a time of day sits, in degrees clockwise from three
+/// o'clock. Midnight is at the bottom and noon at the top, so the morning climbs
+/// the left side and the evening falls down the right, the way the sun goes.
+fn angle_of(seconds: i64) -> f32 {
+    seconds.rem_euclid(SECS_PER_DAY) as f32 / SECS_PER_DAY as f32 * 360.0 + 90.0
+}
+
+fn point_at(seconds: i64, radius: f32) -> (f32, f32) {
+    let (cx, cy) = dial_centre();
+    let radians = angle_of(seconds).to_radians();
+    (cx + radius * radians.cos(), cy + radius * radians.sin())
+}
+
+fn handle_position(seconds: i64) -> (f32, f32) {
+    point_at(seconds, DIAL_RADIUS)
+}
+
+/// The time of day a point on the dial stands for, snapped to `snap` seconds.
+fn time_at(x: f32, y: f32, snap: i64) -> i64 {
+    let (cx, cy) = dial_centre();
+    let degrees = (y - cy).atan2(x - cx).to_degrees();
+    let fraction = (degrees - 90.0).rem_euclid(360.0) / 360.0;
+    let seconds = (fraction * SECS_PER_DAY as f32).round() as i64;
+    let snapped = ((seconds + snap / 2).div_euclid(snap)) * snap;
+    snapped.rem_euclid(SECS_PER_DAY)
+}
+
+fn circular_distance(a: i64, b: i64) -> i64 {
+    let forward = (a - b).rem_euclid(SECS_PER_DAY);
+    forward.min(SECS_PER_DAY - forward)
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+fn draw(canvas: &Canvas, state: &State, palette: &Palette) {
+    let layout = Layout::new(state.split);
+
+    canvas.text(
+        HEADING,
+        "Your day",
+        Font::display(22.0, BOLD),
+        palette.text,
+        Align::Left,
+    );
+    draw_status(canvas, state, palette);
+    draw_dial(canvas, state, palette);
+    draw_time_card(canvas, state, palette, true);
+    draw_time_card(canvas, state, palette, false);
+    draw_what_switches(canvas, state, palette);
+    draw_switches(canvas, state, palette, &layout);
+    draw_footer(canvas, state, palette, &layout);
+}
+
+fn is_hover(state: &State, target: Target) -> bool {
+    state.hover == Some(target)
+}
+
+fn is_pressed(state: &State, target: Target) -> bool {
+    state.pressed == Some(target) && state.hover == Some(target)
+}
+
+fn has_focus_ring(state: &State, target: Target) -> bool {
+    state.keyboard && state.focus == target
+}
+
+fn draw_status(canvas: &Canvas, state: &State, palette: &Palette) {
+    let config = &state.config;
+    let (dot, lead, rest) = if !config.enabled {
+        (
+            palette.muted,
+            "Paused".to_string(),
+            " · automatic switching is off".to_string(),
+        )
+    } else {
+        let plan = schedule::plan(
+            win32::local_seconds_of_day(),
+            config.light_at,
+            config.dark_at,
+        );
+        let (lead, next, dot) = if plan.light {
+            ("Light now", "dark", palette.sun)
+        } else {
+            ("Dark now", "light", palette.moon)
+        };
+        (
+            dot,
+            lead.to_string(),
+            format!(
+                " · {next} at {}, in {}",
+                clock(plan.next_transition),
+                countdown(plan.delay_secs)
+            ),
+        )
+    };
+
+    let lead_font = Font::text(13.0, SEMIBOLD);
+    let rest_font = Font::text(13.0, REGULAR);
+    let lead_width = canvas.measure(&lead, lead_font);
+    let rest_width = canvas.measure(&rest, rest_font);
+    let width = (26.0 + lead_width + rest_width + 14.0).min(INNER);
+    let pill = Rect::new(MARGIN, PILL_Y, width, PILL_H);
+
+    canvas.card(pill, PILL_H / 2.0, palette.surface, palette.border);
+    canvas.circle(pill.x + 14.0, pill.y + PILL_H / 2.0, 4.0, dot);
+    canvas.text(
+        Rect::new(pill.x + 26.0, pill.y, lead_width + 1.0, PILL_H),
+        &lead,
+        lead_font,
+        palette.text,
+        Align::Left,
+    );
+    canvas.text(
+        Rect::new(
+            pill.x + 26.0 + lead_width,
+            pill.y,
+            pill.w - 26.0 - lead_width - 12.0,
+            PILL_H,
+        ),
+        &rest,
+        rest_font,
+        palette.muted,
+        Align::Left,
+    );
+}
+
+fn draw_dial(canvas: &Canvas, state: &State, palette: &Palette) {
+    let (cx, cy) = dial_centre();
+    let config = &state.config;
+
+    // The ring: light from its switch round to the dark one, dark the rest.
+    let light_span = (config.dark_at - config.light_at).rem_euclid(SECS_PER_DAY);
+    let light_sweep = light_span as f32 / SECS_PER_DAY as f32 * 360.0;
+    canvas.ring(cx, cy, DIAL_RADIUS, palette.track, RING_WIDTH);
+    canvas.arc(
+        cx,
+        cy,
+        DIAL_RADIUS,
+        angle_of(config.light_at),
+        light_sweep,
+        palette.sun,
+        RING_WIDTH,
+    );
+    canvas.arc(
+        cx,
+        cy,
+        DIAL_RADIUS,
+        angle_of(config.dark_at),
+        360.0 - light_sweep,
+        palette.moon,
+        RING_WIDTH,
+    );
+
+    // The quarter marks, inside the ring.
+    let mark = Font::text(10.5, MEDIUM);
+    for (label, dx, dy) in [
+        ("12 PM", 0.0, -54.0),
+        ("12 AM", 0.0, 54.0),
+        ("6 AM", -56.0, 0.0),
+        ("6 PM", 56.0, 0.0),
+    ] {
+        canvas.text(
+            Rect::new(cx + dx - 22.0, cy + dy - 8.0, 44.0, 16.0),
+            label,
+            mark,
+            palette.muted,
+            Align::Centre,
+        );
+    }
+
+    // The time now, in the middle, and where it sits on the ring.
+    let now = win32::local_seconds_of_day();
+    let hour = now / 3600;
+    canvas.text(
+        Rect::new(cx - 50.0, cy - 24.0, 100.0, 30.0),
+        &format!("{}:{:02}", clock_hour(hour), now % 3600 / 60),
+        Font::display(24.0, BOLD),
+        palette.text,
+        Align::Centre,
+    );
+    canvas.text(
+        Rect::new(cx - 50.0, cy + 6.0, 100.0, 16.0),
+        &format!("{} · now", meridiem(hour)),
+        Font::text(11.0, REGULAR),
+        palette.muted,
+        Align::Centre,
+    );
+    let (nx, ny) = point_at(now, DIAL_RADIUS);
+    canvas.circle(nx, ny, 6.0, palette.bg);
+    canvas.circle(nx, ny, 4.0, palette.text);
+
+    // The handles, the one being moved drawn on top.
+    let order = if state.selected_light {
+        [false, true]
+    } else {
+        [true, false]
+    };
+    for light in order {
+        let seconds = if light {
+            config.light_at
+        } else {
+            config.dark_at
+        };
+        let (x, y) = handle_position(seconds);
+        let active = state.dragging == Some(light);
+        let radius = if active {
+            HANDLE_RADIUS + 1.5
+        } else {
+            HANDLE_RADIUS
+        };
+        let accent = if light { palette.sun } else { palette.moon };
+        canvas.circle(x, y, radius, palette.surface);
+        canvas.ring(x, y, radius - 1.25, accent, 2.5);
+        if light {
+            canvas.sun(x, y, 14.0, palette.sun_glyph);
+        } else {
+            canvas.moon(x, y, 14.0, palette.moon, palette.surface);
+        }
+        if has_focus_ring(state, Target::Dial) && state.selected_light == light {
+            canvas.ring(x, y, radius + 4.0, palette.focus, 2.0);
         }
     }
 }
 
-fn update_hint(window: HWND) {
-    let Some(state) = state_of(window) else {
-        return;
+fn draw_time_card(canvas: &Canvas, state: &State, palette: &Palette, light: bool) {
+    let (card, seconds, label, ink, earlier, later) = if light {
+        (
+            LIGHT_CARD,
+            state.config.light_at,
+            "Light from",
+            palette.sun_ink,
+            Target::LightEarlier,
+            Target::LightLater,
+        )
+    } else {
+        (
+            DARK_CARD,
+            state.config.dark_at,
+            "Dark from",
+            palette.moon_ink,
+            Target::DarkEarlier,
+            Target::DarkLater,
+        )
     };
-    let advanced = unsafe { (*state).advanced };
-    let previewing = unsafe { (*state).previewing };
-    let hint = unsafe { (*state).fields.hint };
-    set_text(hint, &hint_text(advanced, previewing));
-}
 
-fn hint_text(advanced: bool, previewing: Option<bool>) -> String {
-    let mut text = String::from("Times are local, in 24-hour HH:MM.");
-    if let Some(light) = previewing {
-        let mode = if light { "light" } else { "dark" };
-        let _ = write!(text, "\nPreviewing {mode} mode. Nothing is saved yet.");
-    } else if advanced {
-        text.push_str("\nApps is the app theme; System is the Windows theme.");
+    canvas.card(card, 12.0, palette.surface, palette.border);
+    if light {
+        canvas.sun(card.x + 22.0, card.y + 21.0, 15.0, ink);
+    } else {
+        canvas.moon(card.x + 22.0, card.y + 21.0, 15.0, ink, palette.surface);
     }
-    text
-}
-
-/// Creates a theme combo box, already filled with both themes.
-fn theme_combo(parent: HWND, id: i32) -> HWND {
-    let combo = control(
-        parent,
-        "COMBOBOX",
-        "",
-        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
-        0,
-        id,
+    canvas.text(
+        Rect::new(card.x + 36.0, card.y + 12.0, 140.0, 18.0),
+        label,
+        Font::text(13.0, SEMIBOLD),
+        ink,
+        Align::Left,
+    );
+    canvas.text(
+        Rect::new(card.x + 14.0, card.y + 32.0, 110.0, 38.0),
+        &format!("{:02}:{:02}", seconds / 3600, seconds % 3600 / 60),
+        Font::display(28.0, BOLD),
+        palette.text,
+        Align::Left,
+    );
+    canvas.text(
+        Rect::new(card.x + 14.0, card.y + 68.0, 120.0, 16.0),
+        &clock(seconds),
+        Font::text(12.0, REGULAR),
+        palette.muted,
+        Align::Left,
     );
 
-    for (_, label) in THEMES {
-        let label = to_wide(label);
-        unsafe { SendMessageW(combo, CB_ADDSTRING, 0, label.as_ptr() as isize) };
-    }
-    combo
-}
-
-/// Selects the combo box item that stands for `theme`.
-fn select_theme(combo: HWND, theme: Theme) {
-    let index = THEMES
-        .iter()
-        .position(|(item, _)| *item == theme)
-        .unwrap_or_default();
-    unsafe { SendMessageW(combo, CB_SETCURSEL, index, 0) };
-}
-
-/// The theme selected in a combo box, which always has one.
-fn read_theme(combo: HWND) -> Theme {
-    let index = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) };
-    THEMES
-        .get(index as usize)
-        .map(|(theme, _)| *theme)
-        .unwrap_or(THEMES[0].0)
-}
-
-fn check(checkbox: HWND, checked: bool) {
-    let state = if checked { BST_CHECKED } else { 0 };
-    unsafe { SendMessageW(checkbox, BM_SETCHECK, state, 0) };
-}
-
-fn control(
-    parent: HWND,
-    class: &str,
-    text: &str,
-    styles: u32,
-    extended_styles: u32,
-    id: i32,
-) -> HWND {
-    let class = to_wide(class);
-    let text = to_wide(text);
-    let control = unsafe {
-        CreateWindowExW(
-            extended_styles,
-            class.as_ptr(),
-            text.as_ptr(),
-            WS_CHILD | WS_VISIBLE | styles,
-            0,
-            0,
-            0,
-            0,
-            parent,
-            id as usize as *mut c_void,
-            GetModuleHandleW(std::ptr::null()),
-            std::ptr::null(),
-        )
-    };
-
-    if !control.is_null() {
-        let font: HGDIOBJ = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
-        unsafe { SendMessageW(control, WM_SETFONT, font as usize, 1) };
-    }
-    control
-}
-
-fn save(window: HWND) {
-    let Some(state) = state_of(window) else {
-        return;
-    };
-    let fields = unsafe { &(*state).fields };
-
-    let light = read_text(fields.light_time);
-    let dark = read_text(fields.dark_time);
-
-    // Both fields are validated before either is accepted, so a typo in the
-    // second does not silently discard the first.
-    let light_at = match parse_time(&light, "The light mode time") {
-        Ok(value) => value,
-        Err(message) => return warn(window, &message),
-    };
-    let dark_at = match parse_time(&dark, "The dark mode time") {
-        Ok(value) => value,
-        Err(message) => return warn(window, &message),
-    };
-    if light_at == dark_at {
-        return warn(window, "The two times must be different.");
-    }
-
-    unsafe {
-        (*state).result = Some(Config {
-            light_at,
-            dark_at,
-            enabled: (*state).enabled,
-            light_apps: read_theme(fields.light_apps),
-            light_system: read_theme(fields.light_system),
-            dark_apps: read_theme(fields.dark_apps),
-            dark_system: read_theme(fields.dark_system),
-        });
-        DestroyWindow(window);
+    for (target, plus) in [(earlier, false), (later, true)] {
+        let rect = if plus {
+            plus_button(card)
+        } else {
+            minus_button(card)
+        };
+        let fill = if is_pressed(state, target) {
+            palette.pressed
+        } else if is_hover(state, target) {
+            palette.hover
+        } else {
+            palette.bg
+        };
+        canvas.card(rect, 8.0, fill, palette.border);
+        let (cx, cy) = rect.centre();
+        if plus {
+            canvas.plus(cx, cy, 10.0, palette.text);
+        } else {
+            canvas.minus(cx, cy, 10.0, palette.text);
+        }
+        if has_focus_ring(state, target) {
+            canvas.focus_ring(rect, 8.0, palette);
+        }
     }
 }
 
-/// Parses a time field, applying exactly the rules the settings file uses.
-fn parse_time(text: &str, label: &str) -> Result<i64, String> {
-    config::parse_time_of_day(text)
-        .ok_or_else(|| format!("{label} must be a time of day, such as 07:00."))
-}
+fn draw_what_switches(canvas: &Canvas, state: &State, palette: &Palette) {
+    canvas.text(
+        SECTION_LABEL,
+        "What switches",
+        Font::text(13.0, SEMIBOLD),
+        palette.muted,
+        Align::Left,
+    );
+    canvas.round_rect(SEGMENT, 10.0, palette.track);
+    for (target, rect, label, on) in [
+        (
+            Target::Together,
+            TOGETHER,
+            "Everything together",
+            !state.split,
+        ),
+        (Target::Apart, APART, "Apps and Windows apart", state.split),
+    ] {
+        if on {
+            canvas.round_rect(rect, 7.0, palette.segment_on);
+            if !palette.dark {
+                canvas.round_outline(rect, 7.0, palette.border, 1.0);
+            }
+        } else if is_hover(state, target) {
+            canvas.round_rect(rect, 7.0, palette.pressed);
+        }
+        let colour = if on { palette.text } else { palette.muted };
+        canvas.text(rect, label, Font::text(13.0, MEDIUM), colour, Align::Centre);
+        if has_focus_ring(state, target) {
+            canvas.focus_ring(rect, 7.0, palette);
+        }
+    }
 
-fn state_of(window: HWND) -> Option<*mut State> {
-    let state = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut State;
-    (!state.is_null()).then_some(state)
-}
-
-fn read_text(control: HWND) -> String {
-    let mut buffer = [0u16; 64];
-    let length = unsafe { GetWindowTextW(control, buffer.as_mut_ptr(), buffer.len() as i32) };
-    let length = length.clamp(0, buffer.len() as i32) as usize;
-    String::from_utf16_lossy(&buffer[..length])
-}
-
-fn set_text(control: HWND, text: &str) {
-    if control.is_null() {
+    if !state.split {
         return;
     }
-    let text = to_wide(text);
-    unsafe { SetWindowTextW(control, text.as_ptr()) };
+    let header = Font::text(12.0, REGULAR);
+    for (x, label) in [(APPS_X, "Apps"), (WINDOWS_X, "Windows")] {
+        canvas.text(
+            Rect::new(x, GRID_TOP, CELL_W, 16.0),
+            label,
+            header,
+            palette.muted,
+            Align::Centre,
+        );
+    }
+    for (row, label) in ["When light", "When dark"].into_iter().enumerate() {
+        canvas.text(
+            Rect::new(MARGIN, cell(row * 2).y, GRID_LABEL_W, CELL_H),
+            label,
+            Font::text(13.0, MEDIUM),
+            palette.text,
+            Align::Left,
+        );
+    }
+    let values = [
+        state.config.light_apps,
+        state.config.light_system,
+        state.config.dark_apps,
+        state.config.dark_system,
+    ];
+    for (index, value) in values.into_iter().enumerate() {
+        let rect = cell(index);
+        let target = Target::Cell(index);
+        let dark = value == Theme::Dark;
+        let (fill, ink, edge) = if dark {
+            palette.dark_cell
+        } else {
+            palette.light_cell
+        };
+        canvas.round_rect(rect, 8.0, fill);
+        let edge = if is_hover(state, target) {
+            palette.muted
+        } else {
+            edge
+        };
+        canvas.round_outline(rect, 8.0, edge, 1.0);
+
+        let font = Font::text(13.0, MEDIUM);
+        let label = if dark { "Dark" } else { "Light" };
+        let width = canvas.measure(label, font);
+        let (cx, cy) = rect.centre();
+        let icon_x = cx - (width + 20.0) / 2.0 + 7.0;
+        if dark {
+            canvas.moon(icon_x, cy, 13.0, ink, fill);
+        } else {
+            canvas.sun(icon_x, cy, 13.0, ink);
+        }
+        canvas.text(
+            Rect::new(icon_x + 13.0, rect.y, width + 2.0, rect.h),
+            label,
+            font,
+            ink,
+            Align::Left,
+        );
+        if has_focus_ring(state, target) {
+            canvas.focus_ring(rect, 8.0, palette);
+        }
+    }
 }
 
-fn warn(window: HWND, message: &str) {
-    let message = to_wide(message);
-    let title = to_wide(WINDOW_TITLE);
-    unsafe {
-        MessageBoxW(
-            window,
-            message.as_ptr(),
-            title.as_ptr(),
-            MB_OK | MB_ICONWARNING,
-        )
+fn draw_switches(canvas: &Canvas, state: &State, palette: &Palette, layout: &Layout) {
+    canvas.card(layout.switches, 12.0, palette.surface, palette.border);
+    let rows = [
+        (
+            Target::Automatic,
+            "Switch automatically",
+            "Follow the schedule above",
+            state.config.enabled,
+        ),
+        (
+            Target::Startup,
+            "Start with Windows",
+            "Sits quietly in the notification area",
+            state.autostart,
+        ),
+    ];
+    for (index, (target, title, detail, on)) in rows.into_iter().enumerate() {
+        let row = layout.switch_row(index);
+        if index == 1 {
+            canvas.fill(
+                Rect::new(row.x + 16.0, row.y - 1.0, row.w - 32.0, 1.0),
+                palette.border,
+            );
+        }
+        canvas.text(
+            Rect::new(row.x + 16.0, row.y + 8.0, row.w - 100.0, 20.0),
+            title,
+            Font::text(14.0, MEDIUM),
+            palette.text,
+            Align::Left,
+        );
+        canvas.text(
+            Rect::new(row.x + 16.0, row.y + 28.0, row.w - 100.0, 16.0),
+            detail,
+            Font::text(12.0, REGULAR),
+            palette.muted,
+            Align::Left,
+        );
+        let switch = Rect::new(row.right() - 16.0 - 44.0, row.y + 14.0, 44.0, 24.0);
+        canvas.switch(switch, on, is_hover(state, target), palette);
+        if has_focus_ring(state, target) {
+            canvas.focus_ring(switch, 12.0, palette);
+        }
+    }
+}
+
+fn draw_footer(canvas: &Canvas, state: &State, palette: &Palette, layout: &Layout) {
+    canvas.fill(
+        Rect::new(0.0, layout.footer_y, WIDTH, FOOTER_H + 2.0),
+        palette.surface,
+    );
+    canvas.fill(Rect::new(0.0, layout.footer_y, WIDTH, 1.0), palette.border);
+
+    let label = preview_label(state);
+    let font = Font::text(14.0, MEDIUM);
+    let preview = layout.preview(canvas.measure(&label, font));
+    outline_button(canvas, state, palette, Target::Preview, preview);
+    canvas.eye(preview.x + 22.0, preview.y + 20.0, 16.0, palette.text);
+    canvas.text(
+        Rect::new(preview.x + 38.0, preview.y, preview.w - 40.0, preview.h),
+        &label,
+        font,
+        palette.text,
+        Align::Left,
+    );
+
+    let cancel = layout.cancel();
+    outline_button(canvas, state, palette, Target::Cancel, cancel);
+    canvas.text(cancel, "Cancel", font, palette.text, Align::Centre);
+
+    let save = layout.save();
+    let fill = if is_hover(state, Target::Save) {
+        palette.primary_hover
+    } else {
+        palette.primary
     };
+    canvas.round_rect(save, 8.0, fill);
+    canvas.text(
+        save,
+        "Save",
+        Font::text(14.0, SEMIBOLD),
+        palette.on_primary,
+        Align::Centre,
+    );
+    if has_focus_ring(state, Target::Save) {
+        canvas.focus_ring(save, 8.0, palette);
+    }
 }
 
-/// The full window size for a given client height, caption and border included.
-fn outer_size(client_height: i32) -> (i32, i32) {
-    let mut area = RECT {
-        left: 0,
-        top: 0,
-        right: CLIENT_WIDTH,
-        bottom: client_height,
+fn outline_button(canvas: &Canvas, state: &State, palette: &Palette, target: Target, rect: Rect) {
+    let fill = if is_pressed(state, target) {
+        palette.pressed
+    } else if is_hover(state, target) {
+        palette.hover
+    } else {
+        palette.surface
     };
-    unsafe { AdjustWindowRectEx(&mut area, WINDOW_STYLE, 0, WINDOW_EXTENDED_STYLE) };
-    (area.right - area.left, area.bottom - area.top)
+    canvas.card(rect, 8.0, fill, palette.border);
+    if has_focus_ring(state, target) {
+        canvas.focus_ring(rect, 8.0, palette);
+    }
 }
 
-fn centred(width: i32, height: i32) -> (i32, i32) {
-    let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    ((screen_width - width) / 2, (screen_height - height) / 3)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noon_is_at_the_top_and_midnight_at_the_bottom() {
+        let (cx, cy) = dial_centre();
+        let (x, y) = point_at(12 * 3600, DIAL_RADIUS);
+        assert!((x - cx).abs() < 0.01 && (y - (cy - DIAL_RADIUS)).abs() < 0.01);
+        let (x, y) = point_at(0, DIAL_RADIUS);
+        assert!((x - cx).abs() < 0.01 && (y - (cy + DIAL_RADIUS)).abs() < 0.01);
+        // Morning climbs the left side.
+        let (x, _) = point_at(6 * 3600, DIAL_RADIUS);
+        assert!(x < cx);
+    }
+
+    #[test]
+    fn a_point_on_the_dial_reads_back_as_its_time() {
+        for hours in [0, 3, 7, 12, 19, 23] {
+            let seconds = hours * 3600;
+            let (x, y) = point_at(seconds, DIAL_RADIUS);
+            assert_eq!(time_at(x, y, 60), seconds, "{hours}:00");
+        }
+    }
+
+    #[test]
+    fn a_switch_steps_past_the_other_rather_than_sharing_its_minute() {
+        assert_eq!(separate(3600, 7200, 1), 3600);
+        assert_eq!(separate(7200, 7200, 1), 7260);
+        assert_eq!(separate(7200, 7200, -1), 7140);
+        assert_eq!(separate(0, 0, -1), SECS_PER_DAY - 60);
+    }
+
+    #[test]
+    fn the_nearer_switch_is_measured_round_the_clock() {
+        assert_eq!(circular_distance(23 * 3600, 3600), 2 * 3600);
+        assert_eq!(circular_distance(3600, 23 * 3600), 2 * 3600);
+    }
 }
