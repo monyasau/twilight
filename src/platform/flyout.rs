@@ -499,8 +499,8 @@ fn row_rect(index: usize) -> Rect {
 
 fn targets(state: &State) -> Vec<(Target, Rect)> {
     let mut list = vec![(Target::Settings, SETTINGS_BUTTON)];
-    for index in 0..2 {
-        if state.model.actions[index].enabled {
+    for (index, action) in state.model.actions.iter().enumerate() {
+        if action.enabled {
             list.push((Target::Action(index), action_rect(index)));
         }
     }

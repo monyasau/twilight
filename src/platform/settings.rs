@@ -753,12 +753,10 @@ fn on_key(window: HWND, key: u32) {
                 _ => {}
             }
         }
-        k if k == VK_UP as u32 || k == VK_DOWN as u32 => {
-            if state.focus == Target::Dial {
-                state.selected_light = !state.selected_light;
-                state.keyboard = true;
-                invalidate(window);
-            }
+        k if (k == VK_UP as u32 || k == VK_DOWN as u32) && state.focus == Target::Dial => {
+            state.selected_light = !state.selected_light;
+            state.keyboard = true;
+            invalidate(window);
         }
         _ => {}
     }
