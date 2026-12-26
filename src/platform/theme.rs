@@ -69,19 +69,25 @@ fn theme(value: u32) -> Theme {
 
 /// Tells every top-level window that the immersive colour set changed. Without
 /// this, applications that are already running keep their old colours.
+///
+/// Every window is asked in turn and given up to a second to answer, which adds
+/// up to a second or more on a busy desktop. That wait happens on a thread of
+/// its own, so Twilight's windows keep responding while the rest of the desktop
+/// catches up.
 fn broadcast_settings_change() {
-    let parameter = to_wide(IMMERSIVE_COLOR_SET);
-    let mut result = 0usize;
-
-    unsafe {
-        SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            0,
-            parameter.as_ptr() as isize,
-            SMTO_ABORTIFHUNG,
-            1_000,
-            &mut result,
-        );
-    }
+    std::thread::spawn(|| {
+        let parameter = to_wide(IMMERSIVE_COLOR_SET);
+        let mut result = 0usize;
+        unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                parameter.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                1_000,
+                &mut result,
+            );
+        }
+    });
 }
